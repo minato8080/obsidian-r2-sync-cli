@@ -1,0 +1,19 @@
+[package]
+name = "r2crypt"
+version = "0.1.0"
+edition = "2021"
+description = "WASI crypto accelerator for rclone-base64 compatible r2-sync"
+license = "MIT"
+
+[dependencies]
+aes = "0.8.4"
+base64 = "0.22.1"
+poly1305 = "0.8.0"
+salsa20 = "0.10.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

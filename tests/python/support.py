@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -28,6 +29,9 @@ from r2sync.crypto import (
     MAGIC,
     PlainContent,
     RcloneBase64,
+    WasmRcloneBase64,
+    WASM_OP_CONTENT_ENCRYPT,
+    WASM_OP_PATH_ENCRYPT,
     _aes_block,
     _poly1305,
     _xsalsa_stream,

@@ -75,6 +75,20 @@ Obsidianが起動していない状態でも、VaultとCloudflare R2を同期で
 - NOOPパスは実際にファイルへアクセスする分岐まで絶対パス解決を遅延し、定常時の差分判定でファイルシステムへ再アクセスしない
 - `timingsMs`は適用前R2再確認の`snapshotCheck`、R2変更の`applyRemote`、state保存の`applyCheckpoint`も個別に返す
 
+### 暗号処理のWASMバックエンド（段階導入）
+
+- `r2crypt.wasm`は、rclone-base64の内容暗号化・復号とファイル名暗号化・復号を担当する任意の高速化バックエンドとする。R2上の暗号化形式、nonce、64 KiBブロック、認証タグ、AES-EMEの結果を変更しない
+- WASMコマンドは導出済みの鍵を受け取る固定バイナリプロトコルとし、パスワードやR2資格情報をWASMへ渡さない。鍵導出、同期計画、R2通信、atomic replace、checkpointはPython側の責務とする
+- 通常のWASM呼出しは有限入力の`--batch`方式とし、1回の起動へ複数要求をまとめ、stdinをEOFで閉じてから結果を受け取る。各要求の結果は入力順のフレームで返し、1要求の失敗が他要求の結果を壊さない
+- Python版はWASM要求をサイズ上限内のバッチへ分割し、パス復号、内容復号、パス暗号化、内容暗号化をそれぞれ可能な限りまとめる。1ファイルごとのWASM起動は通常経路にしない
+- `--server`は互換性・開発用のストリーミングモードとして実装を残せるが、a-Shell miniを含む通常のPython経路では使用しない。有限batchを前提にWindows、Android Termux、a-Shell miniで同じプロトコルを使い、a-Shell miniでは同梱`wasm3`を既定ランタイムとする。`wasm`を明示選択した場合だけ、`ios_system()`公式ブリッジで`wasm ... --batch | dash -c ...`を構成する。WASMをトップレベルの左辺で実行し、右辺で出力を一時ファイルへ回収して固有の完了ファイルを期限付きでポーリングする。Pythonからのブリッジ呼出しはdaemonスレッドで監視し、WebView/JITの呼出しが5秒以内に戻らない場合は診断エラーを返す。Apple JITが既知の起動失敗を返した場合は同じパイプでa-Shell同梱の`wasm3`へ一度だけフォールバックする。timeout・中断後は共有pending manifestで再実行を抑止し、完了後に一時ファイルを回収する。外部の`sh`や`fork`には依存しない
+- Pythonの標準ライブラリ実装は常にフォールバックとして残す。WASMを明示選択した実行で未配置・実行不能・検証失敗になった場合は自動的に適用を続けず、`cryptoBackend: "python"`へ戻せる
+- WASMバックエンドは、再現可能なビルド、既存Node/Pythonテストベクトル、複数64 KiBブロック、認証失敗、a-Shell mini上の実行、Pythonからの呼出し、純Pythonフォールバックを確認してから明示設定で有効化する
+- 実行中の進捗と最終JSONへ暗号バックエンド名を出し、WASM選択時は成功したWASM要求数とバッチ起動数を出す。これにより、設定上の選択と実際の暗号処理経路を区別できる
+- `--check-crypto`はR2、Vault、stateを変更せず、設定された暗号バックエンドをPython参照実装との互換処理と往復処理で検査する。WASM選択時はPythonからWASIコマンド、またはa-Shellの`ios_system()`ブリッジ経由トップレベルWASMパイプの完了ファイル待ちまで確認し、失敗時はPASSにしない
+- `--recover-crypto-lease`は、強制終了などで完了マーカーが作られなかった場合に限り、専用一時領域のpending leaseを明示的に解放する。実行中のa-Shellコマンドをkillせず、利用者が停止を確認してから実行する
+- `r2crypt.wasm`単体の完成は暗号バックエンドの本実装を意味するが、iOS版の本実装完了には同期処理への統合とa-Shell mini実機受入れを含める
+
 ## 受入基準
 
 - 1ファイルのPULL後、内容・UTF-8・パス・mtime・次回NOOP判定が一致する

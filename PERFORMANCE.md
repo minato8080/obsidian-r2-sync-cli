@@ -48,10 +48,57 @@
 
 - `tools/benchmark-runtime.mjs`
 - `tools/benchmark_runtime.py`
+- `tools/benchmark_r2crypt.mjs`
 
 共通条件での実行例は次の通り。
 
 ```powershell
 node tools/benchmark-runtime.mjs --profile windows --files 256 --bytes 1024 --repeats 5
 python tools/benchmark_runtime.py --profile windows --files 256 --bytes 1024 --repeats 5
+node tools/benchmark_r2crypt.mjs --files 256 --bytes 16384 --repeats 5
+node tools/benchmark_r2crypt.mjs --mode server --files 256 --bytes 16384 --repeats 5
 ```
+
+## r2cryptバックエンドの測定
+
+同じWindows環境で、256ファイル×16 KiB（合計4 MiB）の内容暗号化・復号を測定した。各サンプルは暗号化・復号を合計512要求、WASM/Rustは1プロセスで実行している。下表のWASM/Rust値はbatch統一前の基準値で、生成済み`dist/r2crypt.wasm`をNode.jsのWASI preview1ランタイムで実行した値であり、a-Shell mini上の性能を意味しない。
+
+| 実装 | 実行方式 | 中央値 |
+|---|---|---:|
+| Node.js | 既存実装 | 103.74 ms |
+| Python | 純Python実装 | 30,594.89 ms |
+| Rust helper | 旧server、1プロセス・512要求 | 190.50 ms |
+| r2crypt.wasm | Node.js WASI、旧server・1プロセス・512要求 | 62.12 ms |
+
+旧server測定では生成済みWASMは純Python比で約492.7倍、既存Node.js比で約1.67倍高速だった。Rust native helperは純Python比で約160.6倍、Node.js比では約1.84倍遅い。1ファイルごとに起動する方式では同条件で5,743.08 msだったため、複数要求を1プロセスへまとめる方式を採用した。WASMの実機測定は未実施なので、a-Shell miniでの実効性能はこの値から断定しない。
+
+### batch/server比較
+
+`tools/benchmark_r2crypt.mjs`の既定値は`--mode batch`で、`--mode server`を指定すると旧方式も比較できる。同じWindows環境で256ファイル×16 KiB、512要求、各10回を順番に測定した参考値は次の通りだった。
+
+| 方式 | 中央値 |
+|---|---:|
+| batch | 80.45 ms |
+| server | 110.41 ms |
+
+この測定ではbatchが約27%短かったが、プロセス負荷によるばらつきがあるため、方式の優劣を固定値として扱わず、利用端末で再測定する。どちらも1回の測定で1プロセスだけを起動している。
+
+### WASMベンチマークモード
+
+生成したWASMには、a-Shell mini上で標準入力を使わずに暗号コアを測る
+`--benchmark`モードを追加した。実行例は次の通り。
+
+```text
+wasm ~/Documents/bin/r2crypt.wasm --benchmark --files 256 --bytes 16384 --repeats 5 --warmups 1
+```
+
+このモードはファイルごとの内容暗号化・復号を同一プロセス内で測定し、WASM
+の起動、Python、R2通信、ファイルI/O、batchプロセスの起動・IPC時間は含めない。
+Windows上のNode WASI preview1での基準値は次の通りである。
+
+| 条件 | 暗号化中央値 | 復号中央値 | 合算中央値 | 往復スループット |
+|---|---:|---:|---:|---:|
+| 256ファイル×16 KiB、5回、warmup 1回 | 27.682 ms | 28.890 ms | **56.572 ms** | **70.707 MiB/s** |
+
+この値はa-Shell mini実機の値ではない。iPhoneで同じコマンドを実行し、出力された
+`median_total_ms`を実機値として記録する。

@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import hashlib
 import hmac
+import json
 import os
+from pathlib import Path
+import secrets
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import threading
 
 from . import PullError
 
@@ -16,6 +27,32 @@ MAGIC = b"RCLONE\x00\x00"
 BLOCK_DATA_SIZE = 64 * 1024
 BLOCK_TAG_SIZE = 16
 HEADER_SIZE = len(MAGIC) + 24
+
+WASM_PROTOCOL_MAGIC = b"R2C1"
+WASM_PROTOCOL_VERSION = 1
+WASM_HEADER_SIZE = 110
+WASM_OP_CONTENT_ENCRYPT = 1
+WASM_OP_CONTENT_DECRYPT = 2
+WASM_OP_PATH_ENCRYPT = 3
+WASM_OP_PATH_DECRYPT = 4
+WASM_MAX_REQUEST_SIZE = 128 * 1024 * 1024
+WASM_MAX_BATCH_INPUT_SIZE = WASM_MAX_REQUEST_SIZE + WASM_HEADER_SIZE + 4
+WASM_OPERATION_NAMES = {
+    WASM_OP_CONTENT_ENCRYPT: "contentEncrypt",
+    WASM_OP_CONTENT_DECRYPT: "contentDecrypt",
+    WASM_OP_PATH_ENCRYPT: "pathEncrypt",
+    WASM_OP_PATH_DECRYPT: "pathDecrypt",
+}
+
+
+def _running_in_ashell() -> bool:
+    """Return whether this Python interpreter is hosted by a-Shell."""
+    app_name = os.environ.get("APPNAME", "").lower()
+    return (
+        os.environ.get("TERM_PROGRAM") == "a-Shell"
+        or app_name.startswith("a-shell")
+        or sys.platform in ("ios", "ios-simulator")
+    )
 
 
 def _gf_mul(a: int, b: int) -> int:
@@ -404,6 +441,1030 @@ class RcloneBase64:
                     break
         return bytes(output)
 
+    def decrypt_paths_batch(self, encrypted_paths: list[str]) -> list[str | Exception]:
+        results: list[str | Exception] = []
+        for encrypted in encrypted_paths:
+            try:
+                results.append(self.decrypt_path(encrypted))
+            except Exception as error:
+                results.append(error)
+        return results
+
+    def encrypt_paths_batch(self, plain_paths: list[str]) -> list[str | Exception]:
+        results: list[str | Exception] = []
+        for plain in plain_paths:
+            try:
+                results.append(self.encrypt_path(plain))
+            except Exception as error:
+                results.append(error)
+        return results
+
+    def decrypt_contents_batch(self, encrypted_contents: list[bytes]) -> list[bytes | Exception]:
+        results: list[bytes | Exception] = []
+        for encrypted in encrypted_contents:
+            try:
+                results.append(self.decrypt_content(encrypted))
+            except Exception as error:
+                results.append(error)
+        return results
+
+    def encrypt_contents_batch(self, plain_contents: list[bytes]) -> list[bytes | Exception]:
+        results: list[bytes | Exception] = []
+        for plain in plain_contents:
+            try:
+                results.append(self.encrypt_content(plain))
+            except Exception as error:
+                results.append(error)
+        return results
+
+
+class WasmRcloneBase64(RcloneBase64):
+    """rclone-base64 cipher using the optional r2crypt.wasm accelerator."""
+
+    batch_enabled = True
+    _ashell_process_lease_lock = threading.Lock()
+
+    def __init__(
+        self,
+        password: str,
+        wasm_path: str | os.PathLike[str],
+        timeout_seconds: float = 300,
+        wasm_command: str | None = None,
+    ):
+        super().__init__(password)
+        path = Path(wasm_path).expanduser()
+        if not path.is_file():
+            raise PullError("wasmPath does not exist or is not a file")
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds:
+            raise PullError("wasm timeout must be positive")
+        if wasm_command is not None and (
+            not isinstance(wasm_command, str) or not wasm_command.strip()
+        ):
+            raise PullError("wasmCommand must be a non-empty command")
+        self.wasm_path = path
+        self.wasm_timeout_seconds = timeout_seconds
+        self.wasm_command = wasm_command.strip() if wasm_command is not None else None
+        self._decrypted_path_cache = {}
+        self._encrypted_path_cache = {}
+        self._batch_lock = threading.Lock()
+        self._batch_invocations = 0
+        self._attempted_requests = 0
+        self._successful_requests = 0
+        self._successful_operations = {}
+        # In a-Shell mini, ``wasm`` is Apple's WebView-backed JIT command and
+        # ``wasm3`` is the bundled native interpreter.  The native interpreter
+        # is the safe default for a Python caller because a nested ios_system
+        # call can leave the WebView command waiting on the main thread. Keep
+        # an explicit ``wasm`` selection available for compatibility testing,
+        # and remember a runtime fallback for a known JIT startup failure.
+        if self.wasm_command in ("wasm", "wasm3"):
+            self._ashell_runtime_command = self.wasm_command
+        elif _running_in_ashell():
+            self._ashell_runtime_command = "wasm3"
+        else:
+            self._ashell_runtime_command = "wasm"
+        self._ashell_runtime_fallback = False
+        self._ashell_command_pending = False
+        self._ashell_pending_paths: tuple[str, ...] | None = None
+        self._ashell_pending_job_id: str | None = None
+        self._ashell_pending_manifest: str | None = None
+
+    def diagnostics(self) -> dict:
+        """Return non-sensitive runtime counters for confirming the WASM path."""
+        with self._batch_lock:
+            return {
+                "batchInvocations": self._batch_invocations,
+                # Keep the old field for callers that only used it as a
+                # process-start counter. It now counts finite batch starts.
+                "workerStarts": self._batch_invocations,
+                "attemptedRequests": self._attempted_requests,
+                "successfulRequests": self._successful_requests,
+                "successfulOperations": dict(self._successful_operations),
+            }
+
+    def close(self) -> None:
+        # Batch invocations are finite. The a-Shell bridge waits for a
+        # pipeline-completion file; regular hosts use a finite subprocess.
+        self._reap_ashell_command()
+        return None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _command(self) -> list[str]:
+        if self.wasm_command is not None:
+            return [self.wasm_command, os.fspath(self.wasm_path), "--batch"]
+        return [os.fspath(self.wasm_path), "--batch"]
+
+    def _uses_ashell_launcher(self) -> bool:
+        # a-Shell's `wasm` is registered in ios_system and is not an OS file.
+        # Calling it through Python's subprocess/exec path cannot launch it.
+        # The bundled `wasm3` command is registered in the same way. A missing
+        # wasmCommand is also safe here: a-Shell resolves the native default.
+        return self.wasm_command in (None, "wasm", "wasm3") and _running_in_ashell()
+
+    def _ashell_launcher_description(self) -> str:
+        if not self._uses_ashell_launcher():
+            return "subprocess"
+        suffix = " fallback" if self._ashell_runtime_fallback else ""
+        return f"a-Shell ios_system pipeline/{self._ashell_runtime_command}{suffix}"
+
+    def _can_fallback_to_wasm3(self, error: PullError) -> bool:
+        if self._ashell_runtime_command != "wasm":
+            return False
+        message = str(error).lower()
+        return (
+            "webassembly interpreter is not running" in message
+            or "jit webassembly is not available" in message
+        )
+
+    @staticmethod
+    def _load_ios_system():
+        """Load a-Shell's ios_system() bridge without making it mandatory."""
+        try:
+            import ctypes
+        except ImportError as error:
+            raise PullError("a-Shell ios_system bridge is unavailable") from error
+
+        candidates = [None, "ios_system", "ios_system.framework/ios_system"]
+        framework_paths = os.environ.get("DYLD_FRAMEWORK_PATH", "")
+        for framework_path in framework_paths.split(os.pathsep):
+            if framework_path:
+                candidates.append(os.path.join(framework_path, "ios_system.framework", "ios_system"))
+        app_dir = os.environ.get("APPDIR")
+        if app_dir:
+            candidates.extend([
+                os.path.join(app_dir, "Frameworks", "ios_system.framework", "ios_system"),
+                os.path.join(app_dir, "ios_system.framework", "ios_system"),
+            ])
+        for candidate in candidates:
+            try:
+                library = ctypes.CDLL(None if candidate is None else candidate)
+                function = getattr(library, "ios_system")
+            except (AttributeError, OSError):
+                continue
+            function.argtypes = [ctypes.c_char_p]
+            function.restype = ctypes.c_int
+            return ctypes, function
+        raise PullError(
+            "a-Shell ios_system bridge is unavailable; set cryptoBackend to python"
+        )
+
+    @staticmethod
+    def _shell_quote(value: str) -> str:
+        # ios_system parses POSIX-style single-quoted arguments.  Keep the
+        # paths generated by tempfile and the user config as data.
+        return "'" + value.replace("'", "'\\''") + "'"
+
+    @staticmethod
+    def _completion_code(path: str) -> int | None:
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return None
+            marker = Path(path).read_bytes()
+        except OSError:
+            return None
+        if not marker.endswith(b"\n"):
+            return None
+        value = marker[:-1]
+        if not value or not (value.isdigit() or (value.startswith(b"-") and value[1:].isdigit())):
+            return None
+        return int(value)
+
+    @staticmethod
+    def _ashell_manifest_path() -> Path:
+        """Return the process-independent a-Shell command lease path."""
+        return Path(tempfile.gettempdir()) / "r2crypt-ashell.pending.json"
+
+    @staticmethod
+    def _ashell_lock_path() -> Path:
+        return Path(tempfile.gettempdir()) / "r2crypt-ashell.lock"
+
+    @staticmethod
+    def _ashell_workspace_path() -> Path:
+        root = Path(tempfile.gettempdir()) / "r2crypt-ashell"
+        try:
+            root.mkdir(mode=0o700, exist_ok=True)
+            if not stat.S_ISDIR(os.lstat(root).st_mode):
+                raise OSError("a-Shell r2crypt temporary workspace is not a directory")
+            os.chmod(root, 0o700)
+        except OSError as error:
+            raise PullError("cannot prepare a-Shell r2crypt temporary workspace") from error
+        return root
+
+    @classmethod
+    @contextlib.contextmanager
+    def _ashell_lease_lock(cls):
+        """Serialize manifest claim/reap across threads and interpreters."""
+        acquired_in_process = cls._ashell_process_lease_lock.acquire(timeout=2.0)
+        if not acquired_in_process:
+            raise PullError("a-Shell r2crypt lease lock is busy")
+        descriptor = None
+        windows_handle = None
+        acquired = False
+        try:
+            deadline = time.monotonic() + 2.0
+            if os.name == "nt":
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32
+                kernel32.CreateFileW.argtypes = [
+                    ctypes.c_wchar_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                ]
+                kernel32.CreateFileW.restype = ctypes.c_void_p
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_int
+                invalid_handle = ctypes.c_void_p(-1).value
+                while True:
+                    candidate = kernel32.CreateFileW(
+                        os.fspath(cls._ashell_lock_path()),
+                        0xC0000000,  # GENERIC_READ | GENERIC_WRITE
+                        0,  # no sharing: the handle itself is the lease
+                        None,
+                        4,  # OPEN_ALWAYS
+                        0x80,  # FILE_ATTRIBUTE_NORMAL
+                        None,
+                    )
+                    if candidate not in (None, invalid_handle):
+                        windows_handle = candidate
+                        acquired = True
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+            else:
+                descriptor = os.open(
+                    os.fspath(cls._ashell_lock_path()),
+                    os.O_CREAT | os.O_RDWR,
+                    0o600,
+                )
+                try:
+                    import fcntl
+                except ImportError as error:
+                    raise PullError("a-Shell r2crypt lease locking is unavailable") from error
+                while True:
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except (BlockingIOError, OSError):
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+            if not acquired:
+                raise PullError("a-Shell r2crypt lease lock is busy")
+            yield
+        finally:
+            if acquired and os.name == "nt" and windows_handle is not None:
+                try:
+                    import ctypes
+
+                    ctypes.windll.kernel32.CloseHandle(windows_handle)
+                except (AttributeError, OSError):
+                    pass
+            if acquired and os.name != "nt" and descriptor is not None:
+                try:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                except (ImportError, OSError):
+                    pass
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            if acquired_in_process:
+                cls._ashell_process_lease_lock.release()
+
+    @staticmethod
+    def _unlink_paths(paths: tuple[str, ...] | list[str]) -> bool:
+        success = True
+        for path in paths:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                success = False
+        return success
+
+    @staticmethod
+    def _valid_ashell_job_id(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) == 32
+            and all(character in "0123456789abcdef" for character in value)
+        )
+
+    @classmethod
+    def _ashell_job_paths(cls, job_id: object) -> tuple[str, ...] | None:
+        if not cls._valid_ashell_job_id(job_id):
+            return None
+        root = cls._ashell_workspace_path()
+        job_path = root / job_id
+        try:
+            job_stat = os.lstat(job_path)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(job_stat.st_mode):
+            return None
+        return tuple(os.fspath(job_path / name) for name in ("input", "output", "error", "done"))
+
+    @classmethod
+    def _create_ashell_job(cls) -> tuple[str, tuple[str, ...]]:
+        root = cls._ashell_workspace_path()
+        for _ in range(4):
+            job_id = secrets.token_hex(16)
+            job_path = root / job_id
+            try:
+                job_path.mkdir(mode=0o700)
+                os.chmod(job_path, 0o700)
+            except FileExistsError:
+                continue
+            except OSError as error:
+                raise PullError("cannot create a-Shell r2crypt job workspace") from error
+            paths = tuple(os.fspath(job_path / name) for name in ("input", "output", "error", "done"))
+            return job_id, paths
+        raise PullError("cannot allocate a-Shell r2crypt job id")
+
+    @classmethod
+    def _create_ashell_job_files(cls, paths: tuple[str, ...]) -> None:
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            for path in paths:
+                descriptor = os.open(path, flags, 0o600)
+                os.close(descriptor)
+        except OSError as error:
+            cls._unlink_paths(paths)
+            raise PullError("cannot create a-Shell r2crypt job files") from error
+
+    @classmethod
+    def _load_ashell_manifest(cls) -> dict | None:
+        manifest_path = cls._ashell_manifest_path()
+        try:
+            raw = manifest_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError:
+            # Fail closed. A partially inaccessible lease must not permit a
+            # second detached wasm command to overlap the first one.
+            return {"invalid": True}
+        try:
+            record = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return {"invalid": True}
+        if not isinstance(record, dict):
+            return {"invalid": True}
+        if record.get("version") != 1 or not cls._valid_ashell_job_id(record.get("jobId")):
+            return {"invalid": True}
+        return record
+
+    @classmethod
+    def _unlink_ashell_manifest(cls) -> bool:
+        try:
+            cls._ashell_manifest_path().unlink()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return not cls._ashell_manifest_path().exists()
+
+    @classmethod
+    def _cleanup_manifest_temps_locked(cls) -> None:
+        manifest_path = cls._ashell_manifest_path()
+        prefix = manifest_path.name + "."
+        try:
+            entries = list(manifest_path.parent.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.name.startswith(prefix) or not entry.name.endswith(".tmp"):
+                continue
+            try:
+                if stat.S_ISREG(os.lstat(entry).st_mode):
+                    entry.unlink()
+            except OSError:
+                pass
+
+    @classmethod
+    def _cleanup_orphan_ashell_jobs_locked(cls, active_job_id: str | None) -> None:
+        """Remove only abandoned files in the private job workspace."""
+        try:
+            entries = list(cls._ashell_workspace_path().iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name == active_job_id or not cls._valid_ashell_job_id(entry.name):
+                continue
+            try:
+                if not stat.S_ISDIR(os.lstat(entry).st_mode):
+                    continue
+            except OSError:
+                continue
+            paths = tuple(os.fspath(entry / name) for name in ("input", "output", "error", "done"))
+            cls._unlink_paths(paths)
+            try:
+                entry.rmdir()
+            except OSError:
+                pass
+
+    def _claim_ashell_manifest_locked(self, job_id: str) -> None:
+        """Claim the single detached a-Shell slot across Python processes.
+
+        A Shortcut can start a fresh Python interpreter while a previous
+        a-Shell command is still detached. The manifest makes that state
+        visible across interpreters, so the new invocation cannot launch a
+        second command until the old completion marker is present.
+        """
+        manifest_path = self._ashell_manifest_path()
+        record = {
+            "version": 1,
+            "jobId": job_id,
+            "state": "launched",
+            "createdAt": time.time(),
+        }
+        payload = json.dumps(record, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        if os.path.lexists(os.fspath(manifest_path)):
+            raise PullError(
+                "previous a-Shell r2crypt command did not report completion"
+            )
+        temporary_manifest = manifest_path.with_name(
+            f"{manifest_path.name}.{job_id}.tmp"
+        )
+        try:
+            descriptor = os.open(
+                os.fspath(temporary_manifest),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+        except FileExistsError as error:
+            raise PullError("a-Shell r2crypt manifest staging file is busy") from error
+        try:
+            written = 0
+            while written < len(payload):
+                count = os.write(descriptor, payload[written:])
+                if count <= 0:
+                    raise OSError("could not write a-Shell lease manifest")
+                written += count
+            os.fsync(descriptor)
+        except OSError:
+            try:
+                os.unlink(temporary_manifest)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(descriptor)
+        if os.path.lexists(os.fspath(manifest_path)):
+            try:
+                os.unlink(temporary_manifest)
+            except OSError:
+                pass
+            raise PullError(
+                "previous a-Shell r2crypt command did not report completion"
+            )
+        try:
+            os.replace(temporary_manifest, manifest_path)
+        except OSError:
+            try:
+                os.unlink(temporary_manifest)
+            except OSError:
+                pass
+            raise
+        self._ashell_pending_manifest = os.fspath(manifest_path)
+
+    def _reap_ashell_command(self) -> bool:
+        try:
+            with self._ashell_lease_lock():
+                return self._reap_ashell_command_locked()
+        except PullError:
+            return False
+
+    @classmethod
+    def recover_ashell_lease(cls) -> bool:
+        """Explicitly release a stuck private a-Shell lease.
+
+        This is an operator action for a process that was killed before it
+        could leave a completion marker. It never recursively deletes the
+        temporary workspace and does not attempt to kill a-Shell's root
+        session.
+        """
+        with cls._ashell_lease_lock():
+            cls._cleanup_manifest_temps_locked()
+            record = cls._load_ashell_manifest()
+            if record is None:
+                return False
+            if not record.get("invalid"):
+                paths = cls._ashell_job_paths(record["jobId"])
+                if paths is not None:
+                    if not cls._unlink_paths(paths) or any(Path(path).exists() for path in paths):
+                        return False
+                    try:
+                        Path(paths[0]).parent.rmdir()
+                    except OSError:
+                        pass
+            return cls._unlink_ashell_manifest()
+
+    def _cleanup_ashell_job_locked(self, job_id: str, paths: tuple[str, ...]) -> bool:
+        # Remove sensitive input/output files first, but keep the completion
+        # marker and manifest until those deletions succeed. If manifest
+        # removal then fails, the marker remains available for a later reap.
+        record = self._load_ashell_manifest()
+        if record is not None and (
+            record.get("invalid") or record.get("jobId") != job_id
+        ):
+            return False
+        if not self._unlink_paths(paths[:-1]) or any(
+            Path(path).exists() for path in paths[:-1]
+        ):
+            return False
+        if not self._unlink_ashell_manifest():
+            return False
+        if not self._unlink_paths(paths[-1:]) or Path(paths[-1]).exists():
+            return False
+        try:
+            Path(paths[0]).parent.rmdir()
+        except OSError:
+            # The job directory is private and empty in the normal case. An
+            # unexpected extra entry is left in place, but never traversed or
+            # recursively deleted.
+            pass
+        return True
+
+    def _reap_ashell_command_locked(self) -> bool:
+        self._cleanup_manifest_temps_locked()
+        if self._ashell_command_pending:
+            if not self._ashell_pending_paths or not self._ashell_pending_job_id:
+                return False
+            if self._completion_code(self._ashell_pending_paths[-1]) is None:
+                return False
+            if not self._cleanup_ashell_job_locked(
+                self._ashell_pending_job_id, self._ashell_pending_paths
+            ):
+                return False
+            self._ashell_pending_paths = None
+            self._ashell_pending_job_id = None
+            self._ashell_pending_manifest = None
+            self._ashell_command_pending = False
+            return True
+
+        record = self._load_ashell_manifest()
+        if record is None:
+            self._cleanup_orphan_ashell_jobs_locked(
+                self._ashell_pending_job_id if self._ashell_command_pending else None
+            )
+            return True
+        if record.get("invalid"):
+            return False
+        job_id = record["jobId"]
+        self._cleanup_orphan_ashell_jobs_locked(job_id)
+        paths = self._ashell_job_paths(job_id)
+        if paths is None or self._completion_code(paths[-1]) is None:
+            return False
+        return self._cleanup_ashell_job_locked(job_id, paths)
+
+    def _run_batch_via_ashell(
+        self, frame: bytes, runtime_command: str | None = None
+    ) -> tuple[int, bytes, bytes]:
+        """Run a finite batch through a-Shell's detached command bridge.
+
+        a-Shell's ``wasm`` command is registered by the app and is backed by a
+        WebView/Worker, rather than being an executable that ``dash`` can
+        launch as a child. Keep it as the top-level left side of an
+        ``ios_system`` pipeline. The right side drains the finite output and
+        writes a completion marker, which also avoids waiting on a pipe EOF in
+        the Python thread while ``joinMainThread`` is false.
+        """
+        ctypes, ios_system = self._load_ios_system()
+        temporary_paths: list[str] = []
+        job_id: str | None = None
+        launch_started = False
+        try:
+            with self._ashell_lease_lock():
+                if not self._reap_ashell_command_locked():
+                    raise PullError(
+                        "previous a-Shell r2crypt command did not report completion"
+                    )
+                job_id, paths = self._create_ashell_job()
+                temporary_paths = list(paths)
+                input_path, output_path, error_path, done_path = paths
+                self._claim_ashell_manifest_locked(job_id)
+                self._ashell_command_pending = True
+                self._ashell_pending_job_id = job_id
+                self._ashell_pending_paths = paths
+                try:
+                    self._create_ashell_job_files(paths)
+                    Path(input_path).write_bytes(frame)
+                    wasm_command = (
+                        f"{runtime_command or self._ashell_runtime_command} "
+                        f"{self._shell_quote(os.fspath(self.wasm_path))} --batch"
+                    )
+                    script = (
+                        f"cat > {self._shell_quote(output_path)}; "
+                        f"test -s {self._shell_quote(output_path)}; "
+                        f"printf \"%s\\n\" \"$?\" > {self._shell_quote(done_path)}"
+                    )
+                    command = (
+                        f"{wasm_command}"
+                        f" < {self._shell_quote(input_path)}"
+                        f" 2> {self._shell_quote(error_path)}"
+                        f" | dash -c {self._shell_quote(script)}"
+                    )
+                    command_buffer = ctypes.create_string_buffer(command.encode("utf-8"))
+                    # Calling ios_system() synchronously is unsafe here. In
+                    # a-Shell, the nested WebView-backed `wasm` command can
+                    # wait for the main-thread WebAssembly interpreter while
+                    # Python is still waiting inside this very call. Run the
+                    # bridge on a daemon thread and observe the completion
+                    # marker from Python instead. ctypes releases the GIL for
+                    # the native call, so this also works with the real bridge.
+                    launch_result: dict[str, object] = {}
+                    launch_finished = threading.Event()
+
+                    def invoke_ios_system() -> None:
+                        try:
+                            launch_result["code"] = int(ios_system(command_buffer))
+                        except BaseException as error:
+                            launch_result["error"] = error
+                        finally:
+                            launch_finished.set()
+
+                    launcher_thread = threading.Thread(
+                        target=invoke_ios_system,
+                        name="r2crypt-ashell-ios-system",
+                        daemon=True,
+                    )
+                    launcher_thread.start()
+                    # From this point the detached pipeline may exist even
+                    # if ios_system itself raises or the Python process stops.
+                    launch_started = True
+                except BaseException:
+                    if not launch_started and self._cleanup_ashell_job_locked(job_id, paths):
+                        self._ashell_pending_manifest = None
+                        self._ashell_pending_job_id = None
+                        self._ashell_pending_paths = None
+                        self._ashell_command_pending = False
+                    raise
+                deadline = time.monotonic() + float(self.wasm_timeout_seconds)
+                # A WebView/JIT launch that never returns is different from a
+                # slow finite batch. Bound only that bridge-start condition so
+                # a-Shell cannot appear frozen for the full 300-second WASM
+                # operation timeout. The lease is intentionally retained on
+                # this path; a later run must reap it after a marker appears
+                # or the user must explicitly recover it after stopping the
+                # stale a-Shell command.
+                launch_deadline = time.monotonic() + min(
+                    float(self.wasm_timeout_seconds), 5.0
+                )
+                return_code = None
+                while True:
+                    completion_code = self._completion_code(done_path)
+                    if completion_code is not None and launch_finished.is_set():
+                        return_code = completion_code
+                        break
+                    if launch_finished.is_set():
+                        launch_error = launch_result.get("error")
+                        if launch_error is not None:
+                            raise PullError(
+                                "cannot invoke a-Shell ios_system launcher"
+                            ) from launch_error
+                        launch_code = int(launch_result.get("code", 0))
+                        if launch_code != 0 and completion_code is None:
+                            raise PullError(
+                                "a-Shell ios_system did not start r2crypt.wasm"
+                            )
+                    if (
+                        self._ashell_runtime_command == "wasm"
+                        and not launch_finished.is_set()
+                        and time.monotonic() >= launch_deadline
+                    ):
+                        raise PullError(
+                            "a-Shell ios_system did not return; set "
+                            '"wasmCommand": "wasm3" and retry'
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise PullError(
+                            "r2crypt.wasm timed out; a-Shell command may still be running"
+                        )
+                    time.sleep(min(0.01, remaining))
+
+                output = Path(output_path).read_bytes()
+                error_output = Path(error_path).read_bytes()
+                if not self._cleanup_ashell_job_locked(job_id, paths):
+                    raise PullError("cannot clean up completed a-Shell r2crypt job")
+                self._ashell_pending_manifest = None
+                self._ashell_pending_job_id = None
+                self._ashell_pending_paths = None
+                self._ashell_command_pending = False
+                return return_code, output, error_output
+        except PullError:
+            raise
+        except (OSError, TypeError, UnicodeError, ValueError) as error:
+            raise PullError("cannot invoke a-Shell ios_system launcher") from error
+        finally:
+            # Do not delete files after a timeout: the detached pipeline
+            # may still be using them. They are retained for the next-call
+            # reaper to remove after the completion marker appears.
+            if not self._ashell_command_pending:
+                self._unlink_paths(temporary_paths)
+                if job_id is not None and temporary_paths:
+                    try:
+                        Path(temporary_paths[0]).parent.rmdir()
+                    except OSError:
+                        pass
+
+    def _make_request(self, operation: int, payload: bytes, nonce: bytes) -> bytes:
+        if len(nonce) != 24:
+            raise PullError("WASM nonce must be 24 bytes")
+        request = (
+            WASM_PROTOCOL_MAGIC
+            + bytes((WASM_PROTOCOL_VERSION, operation))
+            + self.data_key
+            + self.name_key
+            + self.name_tweak
+            + nonce
+            + payload
+        )
+        if len(request) < WASM_HEADER_SIZE:
+            raise PullError("WASM request is truncated")
+        if len(request) > WASM_MAX_REQUEST_SIZE:
+            raise PullError("WASM request is too large")
+        return request
+
+    def _run_batch(self, requests: list[tuple[int, bytes]]) -> list[bytes | PullError]:
+        if not requests:
+            return []
+        frame = bytearray()
+        for _, request in requests:
+            frame.extend(struct.pack("<I", len(request)))
+            frame.extend(request)
+        with self._batch_lock:
+            if self._uses_ashell_launcher() and not self._reap_ashell_command():
+                raise PullError("previous a-Shell r2crypt command did not report completion")
+            self._batch_invocations += 1
+            self._attempted_requests += len(requests)
+            if self._uses_ashell_launcher():
+                try:
+                    return_code, output, error_output = self._run_batch_via_ashell(bytes(frame))
+                    if return_code != 0:
+                        detail = ""
+                        if isinstance(error_output, bytes):
+                            detail = error_output.decode("utf-8", "replace").strip()
+                        suffix = f": {detail[:200]}" if detail else ""
+                        raise PullError(f"r2crypt.wasm failed{suffix}")
+                except PullError as error:
+                    if not self._can_fallback_to_wasm3(error):
+                        raise
+                    self._ashell_runtime_command = "wasm3"
+                    self._ashell_runtime_fallback = True
+                    return_code, output, error_output = self._run_batch_via_ashell(
+                        bytes(frame), runtime_command="wasm3"
+                    )
+            else:
+                try:
+                    completed = subprocess.run(
+                        self._command(),
+                        input=bytes(frame),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=self.wasm_timeout_seconds,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as error:
+                    raise PullError("r2crypt.wasm timed out") from error
+                except (OSError, ValueError) as error:
+                    raise PullError("cannot execute r2crypt.wasm") from error
+                return_code = completed.returncode
+                output = completed.stdout
+                error_output = completed.stderr
+            if return_code != 0:
+                detail = ""
+                if isinstance(error_output, bytes):
+                    detail = error_output.decode("utf-8", "replace").strip()
+                suffix = f": {detail[:200]}" if detail else ""
+                raise PullError(f"r2crypt.wasm failed{suffix}")
+            if not isinstance(output, bytes):
+                raise PullError("r2crypt.wasm returned invalid stdout")
+            results: list[bytes | PullError] = []
+            offset = 0
+            while offset < len(output):
+                if len(output) - offset < 4:
+                    raise PullError("r2crypt.wasm returned a truncated response length")
+                response_length = struct.unpack("<I", output[offset : offset + 4])[0]
+                offset += 4
+                if response_length < 1 or response_length > WASM_MAX_REQUEST_SIZE:
+                    raise PullError("r2crypt.wasm returned an invalid response size")
+                if len(output) - offset < response_length:
+                    raise PullError("r2crypt.wasm returned a truncated response")
+                response = output[offset : offset + response_length]
+                offset += response_length
+                response_index = len(results)
+                if response_index >= len(requests):
+                    raise PullError("r2crypt.wasm returned an unexpected response count")
+                if response[0] == 0:
+                    value = response[1:]
+                    results.append(value)
+                    self._successful_requests += 1
+                    operation = requests[response_index][0]
+                    operation_name = WASM_OPERATION_NAMES.get(operation, f"operation{operation}")
+                    self._successful_operations[operation_name] = (
+                        self._successful_operations.get(operation_name, 0) + 1
+                    )
+                elif response[0] == 1:
+                    message = response[1:].decode("utf-8", "replace").strip()
+                    results.append(PullError(message or "r2crypt.wasm operation failed"))
+                else:
+                    raise PullError("r2crypt.wasm returned an invalid response status")
+            if len(results) != len(requests):
+                raise PullError("r2crypt.wasm returned an unexpected response count")
+            return results
+
+    def _run_requests(
+        self, requests: list[tuple[int, bytes, bytes]]
+    ) -> list[bytes | PullError]:
+        pending: list[tuple[int, bytes]] = []
+        pending_size = 0
+        results: list[bytes | PullError] = []
+        for operation, payload, nonce in requests:
+            request = self._make_request(operation, payload, nonce)
+            frame_size = 4 + len(request)
+            if frame_size > WASM_MAX_BATCH_INPUT_SIZE:
+                raise PullError("WASM batch request is too large")
+            if pending and pending_size + frame_size > WASM_MAX_BATCH_INPUT_SIZE:
+                results.extend(self._run_batch(pending))
+                pending = []
+                pending_size = 0
+            pending.append((operation, request))
+            pending_size += frame_size
+        if pending:
+            results.extend(self._run_batch(pending))
+        return results
+
+    def run_batch_operations(
+        self, operations: list[tuple[int, bytes, bytes]]
+    ) -> list[bytes | Exception]:
+        """Run mixed crypto operations through finite batches.
+
+        This is used by diagnostics and by callers that already have a
+        complete operation set. The higher-level typed batch methods below
+        retain path/content validation and caching.
+        """
+        return self._run_requests(operations)
+
+    def _request(self, operation: int, payload: bytes, nonce: bytes = b"\x00" * 24) -> bytes:
+        result = self._run_requests([(operation, payload, nonce)])[0]
+        if isinstance(result, PullError):
+            raise result
+        return result
+
+    def decrypt_path(self, encrypted: str) -> str:
+        cached = self._decrypted_path_cache.get(encrypted)
+        if cached is not None:
+            return cached
+        if not encrypted:
+            return ""
+        output = self._request(WASM_OP_PATH_DECRYPT, encrypted.encode("utf-8"))
+        try:
+            plain_path = output.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise PullError("r2crypt.wasm returned invalid filename UTF-8") from error
+        return self._cache_name(self._decrypted_path_cache, encrypted, plain_path)
+
+    def encrypt_path(self, plain: str) -> str:
+        normalized = plain.replace("\\", "/")
+        cached = self._encrypted_path_cache.get(normalized)
+        if cached is not None:
+            return cached
+        if not normalized:
+            return ""
+        output = self._request(WASM_OP_PATH_ENCRYPT, normalized.encode("utf-8"))
+        try:
+            encrypted_path = output.decode("ascii")
+        except UnicodeDecodeError as error:
+            raise PullError("r2crypt.wasm returned invalid filename encoding") from error
+        return self._cache_name(self._encrypted_path_cache, normalized, encrypted_path)
+
+    def decrypt_content(self, data: bytes) -> bytes:
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        if len(data) < HEADER_SIZE or data[: len(MAGIC)] != MAGIC:
+            raise PullError("not an rclone encrypted file")
+        nonce = data[len(MAGIC) : HEADER_SIZE]
+        return self._request(WASM_OP_CONTENT_DECRYPT, data, nonce)
+
+    def encrypt_content(self, data: bytes) -> bytes:
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        nonce = os.urandom(24)
+        output = self._request(WASM_OP_CONTENT_ENCRYPT, data, nonce)
+        if len(output) < HEADER_SIZE or output[: len(MAGIC)] != MAGIC or output[len(MAGIC) : HEADER_SIZE] != nonce:
+            raise PullError("r2crypt.wasm returned an invalid encrypted file")
+        return output
+
+    def decrypt_paths_batch(self, encrypted_paths: list[str]) -> list[str | Exception]:
+        results: list[str | Exception | None] = [None] * len(encrypted_paths)
+        requests = []
+        for index, encrypted in enumerate(encrypted_paths):
+            cached = self._decrypted_path_cache.get(encrypted)
+            if cached is not None:
+                results[index] = cached
+            elif not encrypted:
+                results[index] = ""
+            else:
+                requests.append((index, encrypted))
+        raw_results = self._run_requests([
+            (WASM_OP_PATH_DECRYPT, encrypted.encode("utf-8"), b"\x00" * 24)
+            for _, encrypted in requests
+        ])
+        for (index, encrypted), result in zip(requests, raw_results):
+            if isinstance(result, PullError):
+                results[index] = result
+                continue
+            try:
+                plain_path = result.decode("utf-8")
+            except UnicodeDecodeError:
+                results[index] = PullError("r2crypt.wasm returned invalid filename UTF-8")
+                continue
+            results[index] = self._cache_name(self._decrypted_path_cache, encrypted, plain_path)
+        return [result if result is not None else PullError("r2crypt batch result is missing") for result in results]
+
+    def encrypt_paths_batch(self, plain_paths: list[str]) -> list[str | Exception]:
+        normalized_paths = [plain.replace("\\", "/") for plain in plain_paths]
+        results: list[str | Exception | None] = [None] * len(normalized_paths)
+        requests = []
+        for index, normalized in enumerate(normalized_paths):
+            cached = self._encrypted_path_cache.get(normalized)
+            if cached is not None:
+                results[index] = cached
+            elif not normalized:
+                results[index] = ""
+            else:
+                requests.append((index, normalized))
+        raw_results = self._run_requests([
+            (WASM_OP_PATH_ENCRYPT, normalized.encode("utf-8"), b"\x00" * 24)
+            for _, normalized in requests
+        ])
+        for (index, normalized), result in zip(requests, raw_results):
+            if isinstance(result, PullError):
+                results[index] = result
+                continue
+            try:
+                encrypted_path = result.decode("ascii")
+            except UnicodeDecodeError:
+                results[index] = PullError("r2crypt.wasm returned invalid filename encoding")
+                continue
+            results[index] = self._cache_name(self._encrypted_path_cache, normalized, encrypted_path)
+        return [result if result is not None else PullError("r2crypt batch result is missing") for result in results]
+
+    def decrypt_contents_batch(self, encrypted_contents: list[bytes]) -> list[bytes | Exception]:
+        results: list[bytes | Exception | None] = [None] * len(encrypted_contents)
+        requests = []
+        for index, data in enumerate(encrypted_contents):
+            if not isinstance(data, bytes):
+                data = bytes(data)
+            if len(data) < HEADER_SIZE or data[: len(MAGIC)] != MAGIC:
+                results[index] = PullError("not an rclone encrypted file")
+                continue
+            nonce = data[len(MAGIC) : HEADER_SIZE]
+            requests.append((index, data, nonce))
+        raw_results = self._run_requests([
+            (WASM_OP_CONTENT_DECRYPT, data, nonce)
+            for _, data, nonce in requests
+        ])
+        for (index, _, _), result in zip(requests, raw_results):
+            results[index] = result
+        return [result if result is not None else PullError("r2crypt batch result is missing") for result in results]
+
+    def encrypt_contents_batch(self, plain_contents: list[bytes]) -> list[bytes | Exception]:
+        normalized_contents = [data if isinstance(data, bytes) else bytes(data) for data in plain_contents]
+        nonces = [os.urandom(24) for _ in normalized_contents]
+        raw_results = self._run_requests([
+            (WASM_OP_CONTENT_ENCRYPT, data, nonce)
+            for data, nonce in zip(normalized_contents, nonces)
+        ])
+        results: list[bytes | Exception] = []
+        for result, nonce in zip(raw_results, nonces):
+            if isinstance(result, PullError):
+                results.append(result)
+                continue
+            if len(result) < HEADER_SIZE or result[: len(MAGIC)] != MAGIC or result[len(MAGIC) : HEADER_SIZE] != nonce:
+                results.append(PullError("r2crypt.wasm returned an invalid encrypted file"))
+            else:
+                results.append(result)
+        return results
 
 class PlainContent:
     def decrypt_content(self, data: bytes) -> bytes:
@@ -411,3 +1472,9 @@ class PlainContent:
 
     def encrypt_content(self, data: bytes) -> bytes:
         return data
+
+    def decrypt_contents_batch(self, encrypted_contents: list[bytes]) -> list[bytes]:
+        return [self.decrypt_content(data) for data in encrypted_contents]
+
+    def encrypt_contents_batch(self, plain_contents: list[bytes]) -> list[bytes]:
+        return [self.encrypt_content(data) for data in plain_contents]

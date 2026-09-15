@@ -117,6 +117,12 @@ def execute_probe(
     errors = []
     _emit_progress(progress, f"R2から取得・検証しています(並列{min(fetch_concurrency, len(specs))}件)...")
 
+    batch_enabled = bool(getattr(decoder, "batch_enabled", False))
+
+    def fetch_only(spec):
+        rel_path, key = spec
+        return spec, fetch(key or rel_path)
+
     def prepare(spec):
         rel_path, key = spec
         remote = fetch(key or rel_path)
@@ -128,14 +134,36 @@ def execute_probe(
         return {"path": rel_path, "data": clear, "etag": remote.etag, "mtimeMs": _mtime_ms(remote.metadata)}
 
     completed = _run_parallel(
-        specs, prepare, fetch_concurrency,
+        specs, fetch_only if batch_enabled else prepare, fetch_concurrency,
         lambda done, total: _report_fetch_progress(progress, done, total),
     )
     for spec, future in completed:
         try:
-            prepared.append(future.result())
+            if batch_enabled:
+                _, remote = future.result()
+                prepared.append((spec, remote))
+            else:
+                prepared.append(future.result())
         except Exception as error:  # keep result JSON safe; no file has been written yet
             errors.append({"path": spec[0], "error": str(error)})
+    if batch_enabled and prepared:
+        fetched = prepared
+        prepared = []
+        try:
+            decrypted = decoder.decrypt_contents_batch([remote.data for _, remote in fetched])
+        except Exception as error:
+            errors.extend({"path": spec[0], "error": str(error)} for spec, _ in fetched)
+        else:
+            for (spec, remote), clear in zip(fetched, decrypted):
+                if isinstance(clear, Exception):
+                    errors.append({"path": spec[0], "error": str(clear)})
+                    continue
+                try:
+                    clear.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    errors.append({"path": spec[0], "error": str(PullError("decrypted content is not UTF-8"))})
+                    continue
+                prepared.append({"path": spec[0], "data": clear, "etag": remote.etag, "mtimeMs": _mtime_ms(remote.metadata)})
     fetch_validate_ms = round((time.perf_counter() - started) * 1000, 2) - conflict_check_ms
     if errors:
         total_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -285,9 +313,13 @@ def execute_full_sync(
     conflict_check_ms = round((conflict_check_finished - scan_finished) * 1000, 2)
     prepared_count = 0
 
+    batch_enabled = bool(getattr(decoder, "batch_enabled", False))
+
     def fetch_candidate(candidate):
         remote_info = candidate["remote"]
         remote = fetch(remote_info["key"])
+        if batch_enabled:
+            return candidate, remote
         clear = decoder.decrypt_content(remote.data)
         return candidate, remote, clear
 
@@ -298,9 +330,31 @@ def execute_full_sync(
         candidates, fetch_candidate, fetch_concurrency,
         lambda done, total: _report_fetch_progress(progress, done, total),
     )
+    candidate_results = []
+    fetched_candidates = []
     for candidate, future in completed:
         try:
-            candidate, remote_object, remote_bytes = future.result()
+            if batch_enabled:
+                fetched_candidates.append(future.result())
+            else:
+                candidate_results.append(future.result())
+        except Exception as error:
+            errors.append({"path": candidate["path"], "error": str(error)})
+    if batch_enabled and fetched_candidates:
+        try:
+            decrypted = decoder.decrypt_contents_batch(
+                [remote.data for _, remote in fetched_candidates]
+            )
+        except Exception as error:
+            errors.extend({"path": candidate["path"], "error": str(error)} for candidate, _ in fetched_candidates)
+        else:
+            for (candidate, remote), remote_bytes in zip(fetched_candidates, decrypted):
+                if isinstance(remote_bytes, Exception):
+                    errors.append({"path": candidate["path"], "error": str(remote_bytes)})
+                else:
+                    candidate_results.append((candidate, remote, remote_bytes))
+    for candidate, remote_object, remote_bytes in candidate_results:
+        try:
             prepared_count += 1
             path_name = candidate["path"]
             remote_info = candidate["remote"]
@@ -557,23 +611,74 @@ def execute_full_sync(
 
     prepared_pushes = []
     if push:
-        for action in push_actions:
-            try:
-                prepared_pushes.append({
-                    "action": action,
-                    "key": (
-                        action["remote"]["key"] if action.get("remote")
-                        else _remote_key(decoder, remote_prefix, action["path"])
-                    ),
-                    "data": decoder.encrypt_content(action["localBytes"]),
-                    "contentHash": hashlib.sha256(action["localBytes"]).digest(),
-                })
-            except Exception as error:
-                result["ok"] = False
-                result["errors"].append({"path": action["path"], "error": str(error)})
+        if batch_enabled:
+            encoded_keys = {}
+            new_actions = [action for action in push_actions if not action.get("remote")]
+            if new_actions:
+                encoded_paths = decoder.encrypt_paths_batch(
+                    [action["path"] for action in new_actions]
+                )
+                prefix = remote_prefix.replace("\\", "/").strip("/")
+                prefix = prefix + "/" if prefix else ""
+                for action, encoded_path in zip(new_actions, encoded_paths):
+                    if isinstance(encoded_path, Exception):
+                        result["ok"] = False
+                        result["errors"].append({"path": action["path"], "error": str(encoded_path)})
+                    else:
+                        encoded_keys[action["path"]] = prefix + encoded_path
+            push_specs = []
+            if not result["errors"]:
+                for action in push_actions:
+                    push_specs.append({
+                        "action": action,
+                        "key": action["remote"]["key"] if action.get("remote") else encoded_keys[action["path"]],
+                    })
+                encrypted_contents = decoder.encrypt_contents_batch(
+                    [spec["action"]["localBytes"] for spec in push_specs]
+                )
+                for spec, encrypted in zip(push_specs, encrypted_contents):
+                    action = spec["action"]
+                    if isinstance(encrypted, Exception):
+                        result["ok"] = False
+                        result["errors"].append({"path": action["path"], "error": str(encrypted)})
+                    else:
+                        prepared_pushes.append({
+                            "action": action,
+                            "key": spec["key"],
+                            "data": encrypted,
+                            "contentHash": hashlib.sha256(action["localBytes"]).digest(),
+                        })
+        else:
+            for action in push_actions:
+                try:
+                    prepared_pushes.append({
+                        "action": action,
+                        "key": (
+                            action["remote"]["key"] if action.get("remote")
+                            else _remote_key(decoder, remote_prefix, action["path"])
+                        ),
+                        "data": decoder.encrypt_content(action["localBytes"]),
+                        "contentHash": hashlib.sha256(action["localBytes"]).digest(),
+                    })
+                except Exception as error:
+                    result["ok"] = False
+                    result["errors"].append({"path": action["path"], "error": str(error)})
     else:
         for _ in push_actions:
             bump(result["skippedByType"], "PUSH")
+
+    if batch_enabled and not result["errors"]:
+        merge_actions = [action for action in sequential_actions if action["type"] == "MERGE"]
+        if merge_actions:
+            encrypted_merges = decoder.encrypt_contents_batch(
+                [action["data"] for action in merge_actions]
+            )
+            for action, encrypted in zip(merge_actions, encrypted_merges):
+                if isinstance(encrypted, Exception):
+                    result["ok"] = False
+                    result["errors"].append({"path": action["path"], "error": str(encrypted)})
+                else:
+                    action["_encryptedData"] = encrypted
 
     if prepared_pushes and not result["errors"]:
         push_workers = min(apply_concurrency, len(prepared_pushes))
@@ -647,7 +752,12 @@ def execute_full_sync(
             elif action_type == "MERGE":
                 atomic_replace(target, action["data"], action["localMtimeMs"])
                 etag = timed_remote(
-                    put, action["remote"]["key"], decoder.encrypt_content(action["data"]), action["localMtimeMs"]
+                    put,
+                    action["remote"]["key"],
+                    action.get("_encryptedData")
+                    if batch_enabled
+                    else decoder.encrypt_content(action["data"]),
+                    action["localMtimeMs"],
                 )
                 checkpoint(path_name, etag, action["data"])
                 result["applied"] += 1

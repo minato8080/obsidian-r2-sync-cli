@@ -146,6 +146,85 @@ class CliTests(unittest.TestCase):
                 self.assertIn("dry-runのため実際の変更は行っていません", stderr.getvalue())
                 self.assertIn("=== 実行結果 ===", stderr.getvalue())
 
+    def test_check_crypto_uses_no_r2_or_vault_sync(self):
+            with tempfile.TemporaryDirectory() as root:
+                root_path = Path(root)
+                config = root_path / "config.json"
+                config.write_text(json.dumps({
+                    "vaultPath": str(root_path / "vault-not-created"),
+                    "statePath": "state.json",
+                    "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+                    "bucket": "<bucket-name>",
+                    "accessKeyId": "key",
+                    "secretAccessKey": "secret",
+                    "password": "test-password",
+                    "mode": "full",
+                    "cryptoBackend": "python",
+                }), encoding="utf-8")
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+
+                with mock.patch.object(
+                    cli_module, "R2Client", side_effect=AssertionError("R2 must not be used")
+                ) as client_type:
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        exit_code = cli_module.main(["--config", str(config), "--check-crypto"])
+
+                self.assertEqual(exit_code, 0)
+                payload = json.loads(stdout.getvalue())
+                self.assertEqual(payload, {
+                    "ok": True,
+                    "mode": "crypto-check",
+                    "checked": True,
+                    "cryptoBackend": "python",
+                })
+                self.assertIn("crypto check: PASS", stderr.getvalue())
+                self.assertIn("crypto backend: python", stderr.getvalue())
+                client_type.assert_not_called()
+                self.assertFalse((root_path / "vault-not-created").exists())
+
+    def test_recover_crypto_lease_is_explicit_and_uses_no_r2_or_vault_sync(self):
+            with tempfile.TemporaryDirectory() as root:
+                root_path = Path(root)
+                config = root_path / "config.json"
+                config.write_text(json.dumps({
+                    "vaultPath": str(root_path / "vault-not-created"),
+                    "statePath": "state.json",
+                    "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+                    "bucket": "<bucket-name>",
+                    "accessKeyId": "key",
+                    "secretAccessKey": "secret",
+                    "password": "test-password",
+                    "mode": "full",
+                    "cryptoBackend": "python",
+                }), encoding="utf-8")
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+
+                with mock.patch.object(
+                    cli_module, "R2Client", side_effect=AssertionError("R2 must not be used")
+                ) as client_type:
+                    with mock.patch.object(
+                        cli_module.WasmRcloneBase64,
+                        "recover_ashell_lease",
+                        return_value=True,
+                    ) as recover:
+                        with redirect_stdout(stdout), redirect_stderr(stderr):
+                            exit_code = cli_module.main([
+                                "--config", str(config), "--recover-crypto-lease"
+                            ])
+
+                self.assertEqual(exit_code, 0)
+                self.assertEqual(json.loads(stdout.getvalue()), {
+                    "ok": True,
+                    "mode": "crypto-lease-recovery",
+                    "recovered": True,
+                })
+                self.assertIn("lease: recovered", stderr.getvalue())
+                recover.assert_called_once_with()
+                client_type.assert_not_called()
+                self.assertFalse((root_path / "vault-not-created").exists())
+
     def test_nested_config_ignore_glob_still_uses_vault_root(self):
             with tempfile.TemporaryDirectory() as root:
                 root_path = Path(root)

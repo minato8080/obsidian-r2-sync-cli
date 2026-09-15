@@ -9,6 +9,7 @@ from . import PullError
 
 
 UNICODE_COLLISION_POLICIES = {"error", "prefer-nfc"}
+CRYPTO_BACKENDS = {"python", "wasm"}
 
 
 def _config_relative_path(value: str | Path, config_path: Path) -> Path:
@@ -44,6 +45,24 @@ def _load_config(path: Path) -> dict:
         raise PullError("textMergeBaseMaxBytes must be a non-negative integer")
     if "recheckRemoteBeforeApply" in config and not isinstance(config["recheckRemoteBeforeApply"], bool):
         raise PullError("recheckRemoteBeforeApply must be true or false")
+    crypto_backend = config.get("cryptoBackend", "python")
+    if not isinstance(crypto_backend, str) or crypto_backend not in CRYPTO_BACKENDS:
+        raise PullError("cryptoBackend must be python or wasm")
+    if crypto_backend == "wasm":
+        if config.get("encryption", "rclone-base64") != "rclone-base64":
+            raise PullError("cryptoBackend wasm requires rclone-base64 encryption")
+        if not isinstance(config.get("wasmPath"), str) or not config["wasmPath"].strip():
+            raise PullError("wasmPath is required when cryptoBackend is wasm")
+    if "wasmCommand" in config and config["wasmCommand"] is not None and (
+        not isinstance(config["wasmCommand"], str) or not config["wasmCommand"].strip()
+    ):
+        raise PullError("wasmCommand must be a non-empty command")
+    if "wasmTimeoutSeconds" in config and (
+        isinstance(config["wasmTimeoutSeconds"], bool)
+        or not isinstance(config["wasmTimeoutSeconds"], (int, float))
+        or not 0 < config["wasmTimeoutSeconds"]
+    ):
+        raise PullError("wasmTimeoutSeconds must be positive")
     fetch_concurrency = config.get("fetchConcurrency", 2)
     if isinstance(fetch_concurrency, bool) or not isinstance(fetch_concurrency, int) or not 1 <= fetch_concurrency <= 16:
         raise PullError("fetchConcurrency must be an integer from 1 to 16")

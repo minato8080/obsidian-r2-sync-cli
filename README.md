@@ -16,6 +16,10 @@ obsidian-r2-sync-cli は、Remotely Save が使う暗号化フォーマット(`r
 - 既定は**dry-run**。実際の変更には `--apply` が必要、削除はさらに `--allow-delete` が必要
 - 両側変更時はmtimeが新しい方でそのまま上書き（バックアップコピーは作らない。git等で別途バージョン管理している運用を想定）
 - `esbuild` で依存込みの単一ファイル(`dist/*.bundle.cjs`)にビルド可能。`node_modules` なしでどこでも実行できる
+- Python版には、互換性を維持したまま暗号処理だけを置き換える有限batch型のWASI/WASMバックエンド(`r2crypt.wasm`)を用意できる（実機受入れ前の既定値は純Python）
+
+> [!warning]
+> `codex/r2crypt-wasm` のWASM/a-Shell対応は実験用チェックポイントです。a-Shell miniでのWASM直接実行は確認済みですが、Pythonから`ios_system()`経由でWASMを呼ぶ経路は停止・エラーが確認されており、本番同期には使用しないでください。iOSの本番経路は`cryptoBackend: "python"`を使用します。
 
 ## 動作要件
 

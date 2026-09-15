@@ -31,7 +31,7 @@ tests/python/
 └── test_sync.py
 ```
 
-`python py/sync.py ...`をrepository上の実行形式とする。配布時も`sync.py`と`r2sync/`を同じ階層へ配置する。
+`python py/sync.py ...`をrepository上の実行形式とする。配布時も`sync.py`と`r2sync/`を同じ階層へ配置する。WASMバックエンドを使う場合は、配布先から参照できる`r2crypt.wasm`も配置する。
 
 ## 依存方向
 
@@ -48,15 +48,17 @@ planner → 標準ライブラリのみ
 
 ## 設定とCLI
 
-設定JSONのkey、default、validationは既存形式を維持する。主要項目は`vaultPath`、`statePath`、R2接続情報、`password`、`mode`、`remotePrefix`、`files`、`ignoreExtra`、`fetchConcurrency`、`applyConcurrency`、`requestTimeoutSeconds`、`unicodeCollisionPolicy`、`textMergeBaseMaxBytes`、`recheckRemoteBeforeApply`である。
+設定JSONのkey、default、validationは既存形式を維持する。主要項目は`vaultPath`、`statePath`、R2接続情報、`password`、`mode`、`remotePrefix`、`files`、`ignoreExtra`、`fetchConcurrency`、`applyConcurrency`、`requestTimeoutSeconds`、`unicodeCollisionPolicy`、`textMergeBaseMaxBytes`、`recheckRemoteBeforeApply`、`cryptoBackend`、`wasmPath`、`wasmCommand`、`wasmTimeoutSeconds`である。
 
 `mode`は必須とし、`full`または`probe`を指定する。相対`statePath`は設定JSONのdirectoryだけを基準とする。
 
-CLI optionは`--apply`、`--allow-delete`、`--check-ignore`、`--verbose`とする。stdoutは最終JSON専用、進捗はstderrへ逐次flushする。
+CLI optionは`--apply`、`--allow-delete`、`--check-ignore`、`--verbose`、`--check-crypto`、`--recover-crypto-lease`とする。stdoutは最終JSON専用、進捗はstderrへ逐次flushする。通常同期では暗号バックエンド名を表示し、WASM選択時は成功要求数とバッチ起動数を表示する。`--check-crypto`はR2接続とVault/state変更を行わず、暗号経路だけを検査する。`--recover-crypto-lease`は、プロセス強制終了などで完了マーカーが残らない場合に、専用一時領域だけを明示的に解放する。
 
 ## 暗号化とR2
 
-標準ライブラリでscrypt、AES-EME filename encryption、XSalsa20-Poly1305 content encryptionを実装する。AES key schedule、S-box、GF table、filename変換はbounded cacheで再利用する。
+標準ライブラリでscrypt、AES-EME filename encryption、XSalsa20-Poly1305 content encryptionを実装する。AES key schedule、S-box、GF table、filename変換はbounded cacheで再利用する。`r2crypt.wasm`を明示選択した場合は、Pythonがscryptで導出した`dataKey`、`nameKey`、`nameTweak`を固定バイナリ要求へ詰め、WASMの結果を検証して同じ暗号APIとして扱う。通常のホストでは`<wasmCommand> <wasmPath> --batch`へ有限サイズの要求群を渡し、stdinを閉じて終了を待つ。a-Shell miniでは`wasm3`をPython呼出しの既定ランタイムとする。`wasm3`は同梱のネイティブインタプリタであり、WebViewの起動待ちを含まない。`wasm`を明示選択した場合は、同コマンドが`ios_system`へ登録されたWebView/JITコマンドでOS実行ファイルではないため、Pythonから公式の`ios_system()`ブリッジで`wasm ... --batch | dash -c ...`という有限パイプを構成する。WASMはパイプの左辺（トップレベル）で実行し、右辺の`dash` builtinが出力を一時ファイルへ回収して固有の完了ファイルを書く。Pythonはそのファイルを期限付きでポーリングし、ブリッジ自体もdaemonスレッドで呼び出す。`wasm`のブリッジ呼出しが戻らない場合は最大5秒で診断エラーを返す。外部の`sh`や`fork`には依存せず、a-ShellのPython本体セッションを変更しない。WebView JITの起動失敗が既知のエラーとして返った場合は、同じパイプ方式で同梱の`wasm3`へ一度だけフォールバックする。`wasmCommand`を省略した場合は、a-Shell miniでは`wasm3`、それ以外では`wasmPath --batch`を直接起動する。
+
+WASM呼出しは暗号APIの境界に閉じ込め、R2通信・同期計画・ファイル置換へWASM依存を漏らさない。WASMの終了コード、短い出力、認証失敗、プロトコル不一致は`PullError`へ変換し、適用前の検証段階で停止する。バッチ内の個別エラーは対応する要求だけへ割り当てる。WASMが未設定のときは従来の標準ライブラリ実装を使う。a-Shell miniでは`subprocess`で`wasm`を直接起動せず、`ios_system()`のトップレベルWASMパイプと完了ファイルを期限付きで待って有限batchを実行する。Pythonからのa-Shellブリッジはdaemonスレッドで監視し、明示的な`wasm`選択でブリッジが5秒以内に戻らない場合は、未完了ジョブを保持したまま再実行抑止付きの診断エラーにする。WebView JITが利用できないというエラーがブリッジから返ったときだけ`wasm3`へフォールバックし、実際に選ばれたランタイムは進捗表示で確認できる。timeout、Shortcut中断、Pythonプロセス終了後も未完了の一時ファイルを即時削除せず、共有pending manifestで再実行を抑止し、完了マーカー後に回収する。ブリッジが取得できない場合は暗号処理を継続せず、`cryptoBackend: "python"`へ戻せるエラーにする。
 
 R2 accessはAWS SigV4で署名し、GET、PUT、DELETE、ListObjectsV2 paginationを提供する。request timeoutは`requestTimeoutSeconds`、read-only取得並列数は`fetchConcurrency`を使う。PUSHのPUT並列数は`applyConcurrency`を使い、Vault書込み、MERGE、DELETEは逐次実行する。
 
@@ -119,7 +121,7 @@ NOOPは`unchanged`だけへ集計し、適用対象、事前再検証、checkpoi
 
 Vault/mode、local/remote/state件数、action別計画、取得・適用進捗、最終集計をstderrへ出す。action pathはtypeごとに20件まで表示する。最終JSONだけをstdoutへ出す。
 
-`timingsMs`は`scanLocal`、`listRemote`、`decodeRemote`、`reconcileLocal`、`conflictCheck`、`fetchValidate`、`snapshotCheck`、`applyRemote`、`applyCheckpoint`、`total`を必要に応じて返す。
+`timingsMs`は`scanLocal`、`listRemote`、`decodeRemote`、`reconcileLocal`、`conflictCheck`、`fetchValidate`、`snapshotCheck`、`applyRemote`、`applyCheckpoint`、`total`を必要に応じて返す。最終JSONには`cryptoBackend`を含め、WASM実行時は`cryptoSuccessfulRequests`、`cryptoBatchInvocations`、`cryptoSuccessfulOperations`も含める。
 
 内部結果の`ignoredRemoteObjects`は診断用に保持するが、stdout用copyではroutine ignore detailを省略し、総数・省略数と、復号不能など先頭20件の詳細だけを返す。
 

@@ -226,6 +226,7 @@ def _collect_remote_objects(
     ignored = []
     conflicts = []
     _, ignored_file = _ignore_matcher(extra_patterns, protected_paths)
+    remote_entries = []
     for raw in listed:
         if not isinstance(raw, dict) or not isinstance(raw.get("key"), str):
             conflicts.append({"path": "<remote-list>", "reason": "R2 LIST returned an invalid object"})
@@ -234,8 +235,22 @@ def _collect_remote_objects(
         if prefix and not key.startswith(prefix):
             continue
         encrypted_path = key[len(prefix):] if prefix else key
+        remote_entries.append((raw, key, encrypted_path))
+
+    batch_decoder = getattr(decoder, "decrypt_paths_batch", None)
+    decoded_paths = (
+        batch_decoder([encrypted_path for _, _, encrypted_path in remote_entries])
+        if batch_decoder is not None
+        else None
+    )
+    for index, (raw, key, encrypted_path) in enumerate(remote_entries):
         try:
-            decoded_path = decoder.decrypt_path(encrypted_path) if hasattr(decoder, "decrypt_path") else encrypted_path
+            if decoded_paths is not None:
+                decoded_path = decoded_paths[index]
+                if isinstance(decoded_path, Exception):
+                    raise decoded_path
+            else:
+                decoded_path = decoder.decrypt_path(encrypted_path) if hasattr(decoder, "decrypt_path") else encrypted_path
             decoded_spelling = _safe_relative_spelling(decoded_path)
             rel_path = unicodedata.normalize("NFC", decoded_spelling)
         except Exception as error:
