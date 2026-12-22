@@ -60,7 +60,7 @@ NOOPは集計だけに含め、適用・checkpoint更新・適用進捗から外
 
 ## 除外規則
 
-`src/ignore.js`は`.git/`、`node_modules/`、`.DS_Store`、`Thumbs.db`、`state.json`を既定除外する。環境固有の除外は`config.json`の`ignoreExtra`で指定し、Python版と同じくVaultルート基準で評価する。設定ファイル、state、state更新用一時ファイルは自動保護する。
+`src/ignore.js`は`.git/`、`node_modules/`、`.DS_Store`、`Thumbs.db`、`state.json`を既定除外する。環境固有の除外は`config.json`の`ignoreExtra`で指定し、Python版と同じくVaultルート基準で評価する。設定ファイル、state、state更新用一時ファイルは自動保護する。同じ判定を旧checkpointにも適用し、後から除外したパスは記録だけを外してローカルとR2の実体は変更しない。
 
 `ignoreExtra`はVaultルート基準のgitignore風globである。先頭`/`はVault直下、slashを含むpatternはVaultからの相対、slashを含まないpatternは全階層に一致する。`*`と`?`はslashをまたがず、`**`は複数階層をまたぐ。`./path`は`/path`と同じ扱いを維持する。
 

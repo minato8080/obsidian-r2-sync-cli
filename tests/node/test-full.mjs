@@ -43,6 +43,27 @@ function runCli(args, options) {
 
 async function run() {
   {
+    // Paths that became ignored after a sync: keep both copies, drop only the checkpoint entry.
+    const { root, vault, state } = await makeRoot("r2-sync-full-newly-ignored-");
+    try {
+      await fs.mkdir(path.join(vault, "work"));
+      await fs.writeFile(path.join(vault, "work", "a.md"), "a");
+      await fs.writeFile(path.join(vault, "note.md"), "one");
+      const objects = new Map(), api = remoteApi(objects);
+      const sync = (patterns) => executeFullSync({ vaultPath: vault, statePath: state, ...api, cipher, apply: true, allowDelete: true, listLocalFiles, loadState, saveState, ignoreMatcher: createIgnoreMatcher(patterns) });
+      assert.equal((await sync([])).ok, true);
+      await fs.writeFile(path.join(vault, "note.md"), "two!");
+      const result = await sync(["work/**"]);
+      assert.deepEqual(result.conflicts, []);
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.appliedByType, { PUSH: 1 });
+      await fs.access(path.join(vault, "work", "a.md"));
+      assert.equal(objects.has("work/a.md"), true);
+      assert.deepEqual(Object.keys(await loadState(state)), ["note.md"]);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }
+
+  {
     const { root, vault } = await makeRoot("r2-sync-full-path-");
     try {
       const outside = path.join(root, "outside");

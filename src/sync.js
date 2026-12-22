@@ -207,7 +207,9 @@ export async function executeFullSync(options) {
   const listStarted = performance.now(), listed = await listRemote(); const listRemoteMs = performance.now() - listStarted;
   const decodeStarted = performance.now(), collected = await collectRemote(listed, cipher, r2Prefix, ignoreMatcher, unicodeCollisionPolicy, collisionStats, reservedKeys); const decodeRemote = performance.now() - decodeStarted;
   const reconcileStarted = performance.now(), reconciled = await reconcileLocalFiles(root, localFiles, collected.remotes.keys()); const reconcileLocal = performance.now() - reconcileStarted;
-  const previous = await options.loadState(statePath, unicodeCollisionPolicy, collisionStats);
+  const loadedState = await options.loadState(statePath, unicodeCollisionPolicy, collisionStats);
+  // Newly ignored paths may still exist on both sides; planning them as deletions would conflict on every run.
+  const previous = Object.fromEntries(Object.entries(loadedState).filter(([relPath]) => !ignoreMatcher.isIgnoredFile(relPath)));
   let manifest = null, manifestStatus = manifestObjectKey && manifestKey ? "absent" : "disabled";
   if (manifestObjectKey && manifestKey) {
     try {
