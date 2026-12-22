@@ -8,6 +8,7 @@ import { classifyLocalPaths, listLocalFiles, summarizeIncludedPaths, vaultPath }
 import { loadState, saveState } from "./state.js";
 import { executeFullSync } from "./sync.js";
 import { executeProbe } from "./probe.js";
+import { executePrune } from "./prune.js";
 
 function argValue(args, name, fallback) { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : fallback; }
 function formatCount(count, singular, plural = `${singular}s`) { return `${count} ${count === 1 ? singular : plural}`; }
@@ -71,6 +72,13 @@ async function main() {
     const result = await executeProbe(config, r2, cipher, ignoreMatcher, apply); report(result); console.log(JSON.stringify(resultForJson(result), null, 2)); process.exitCode = result.ok ? 0 : 1; return;
   }
   await r2.checkConnection();
+  if (args.includes("--prune-ignored")) {
+    const only = argValue(args, "--only", null), expect = argValue(args, "--expect", null);
+    const result = await executePrune({
+      vaultPath: config.vaultPath, listRemote: () => r2.listAll(), deleteObject: (key) => r2.deleteObject(key), cipher, r2Prefix: config.r2.prefix, ignoreMatcher, onlyMatcher: only === null ? null : createIgnoreMatcher([only]), manifestObjectKey: config.manifestObjectKey, unicodeCollisionPolicy: config.unicodeCollisionPolicy, apply, allowDelete, expected: expect === null ? null : Number(expect), progress: (message) => console.error(message),
+    });
+    console.log(JSON.stringify({ ...result, errorsTotal: result.errors.length, errors: result.errors.slice(0, 20) }, null, 2)); process.exitCode = result.ok ? 0 : 1; return;
+  }
   const result = await executeFullSync({
     vaultPath: config.vaultPath, statePath: config.statePath, listRemote: () => r2.listAll(), getObject: (key) => r2.getObject(key), putObject: (key, bytes, metadata) => r2.putObject(key, bytes, metadata), deleteObject: (key) => r2.deleteObject(key), cipher, r2Prefix: config.r2.prefix, extraPatterns: config.ignoreExtra, protectedRelPaths: config.protectedRelPaths, unicodeCollisionPolicy: config.unicodeCollisionPolicy, textMergeBaseMaxBytes: config.textMergeBaseMaxBytes, recheckRemoteBeforeApply: config.recheckRemoteBeforeApply, manifestObjectKey: config.manifestObjectKey, manifestKey: config.manifestKey, apply, allowDelete, listLocalFiles, loadState, saveState, ignoreMatcher, progress: (message) => console.error(message),
   });

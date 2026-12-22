@@ -65,7 +65,7 @@ export function threeWayMerge(base, local, remote) {
   output.push(...baseLines.slice(cursor)); return { data: Buffer.from(output.join("")), conflict: false };
 }
 
-async function collectRemote(remoteItems, cipher, prefix, ignoreMatcher, policy = "error", stats = { ignored: 0 }, reservedKeys = new Set()) {
+export async function collectRemote(remoteItems, cipher, prefix, ignoreMatcher, policy = "error", stats = { ignored: 0 }, reservedKeys = new Set()) {
   const grouped = new Map(), ignored = [], conflicts = [];
   for (const raw of remoteItems) {
     if (!raw || typeof raw.key !== "string") { conflicts.push({ path: "<remote-list>", reason: "R2 LIST returned an invalid object" }); continue; }

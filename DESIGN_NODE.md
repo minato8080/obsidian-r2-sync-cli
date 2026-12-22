@@ -62,6 +62,8 @@ NOOPは集計だけに含め、適用・checkpoint更新・適用進捗から外
 
 `src/ignore.js`は`.git/`、`node_modules/`、`.DS_Store`、`Thumbs.db`、`state.json`を既定除外する。環境固有の除外は`config.json`の`ignoreExtra`で指定し、Python版と同じくVaultルート基準で評価する。設定ファイル、state、state更新用一時ファイルは自動保護する。同じ判定を旧checkpointにも適用し、後から除外したパスは記録だけを外してローカルとR2の実体は変更しない。
 
+除外後にR2へ残ったobjectは`--prune-ignored`で一覧し、`--prune-ignored --apply --allow-delete --expect <件数>`で削除する（`--only <glob>`で範囲を絞れる）。候補数が`--expect`と違えば何も削除しない。復号できないobject、manifest、同期対象のpathは候補にせず、Vaultとcheckpointは変更しない。一覧の`missingLocally`は、この端末のVaultに同じpathがない件数である。
+
 `ignoreExtra`はVaultルート基準のgitignore風globである。先頭`/`はVault直下、slashを含むpatternはVaultからの相対、slashを含まないpatternは全階層に一致する。`*`と`?`はslashをまたがず、`**`は複数階層をまたぐ。`./path`は`/path`と同じ扱いを維持する。
 
 暗号化されずに置かれるlegacy metadata objectは、filename復号に失敗するためremote同期対象から除外される。
