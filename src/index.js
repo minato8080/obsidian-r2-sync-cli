@@ -29,8 +29,10 @@ function report(result) {
 
 async function main() {
   const args = process.argv.slice(2), apply = args.includes("--apply"), allowDelete = args.includes("--allow-delete");
-  if (args.includes("--help")) { console.log("Usage: node src/index.js [--config config.json] [--apply] [--allow-delete]"); return; }
+  if (args.includes("--help")) { console.log("Usage: node src/index.js [--config config.json] [--apply] [--allow-delete] [--conflict-resolution merge|local|remote]"); return; }
   const config = await loadConfig(argValue(args, "--config", path.join(process.cwd(), "config.json")));
+  const conflictResolution = argValue(args, "--conflict-resolution", config.conflictResolution);
+  if (!["merge", "local", "remote"].includes(conflictResolution)) throw new Error("--conflict-resolution must be merge, local, or remote");
   if (config.legacyStatePath && config.statePath !== config.legacyStatePath) {
     try {
       await fs.access(config.statePath);
@@ -80,7 +82,7 @@ async function main() {
     console.log(JSON.stringify({ ...result, errorsTotal: result.errors.length, errors: result.errors.slice(0, 20) }, null, 2)); process.exitCode = result.ok ? 0 : 1; return;
   }
   const result = await executeFullSync({
-    vaultPath: config.vaultPath, statePath: config.statePath, listRemote: () => r2.listAll(), getObject: (key) => r2.getObject(key), putObject: (key, bytes, metadata) => r2.putObject(key, bytes, metadata), deleteObject: (key) => r2.deleteObject(key), cipher, r2Prefix: config.r2.prefix, extraPatterns: config.ignoreExtra, protectedRelPaths: config.protectedRelPaths, unicodeCollisionPolicy: config.unicodeCollisionPolicy, textMergeBaseMaxBytes: config.textMergeBaseMaxBytes, recheckRemoteBeforeApply: config.recheckRemoteBeforeApply, manifestObjectKey: config.manifestObjectKey, manifestKey: config.manifestKey, apply, allowDelete, listLocalFiles, loadState, saveState, ignoreMatcher, progress: (message) => console.error(message),
+    vaultPath: config.vaultPath, statePath: config.statePath, listRemote: () => r2.listAll(), getObject: (key) => r2.getObject(key), putObject: (key, bytes, metadata) => r2.putObject(key, bytes, metadata), deleteObject: (key) => r2.deleteObject(key), cipher, r2Prefix: config.r2.prefix, extraPatterns: config.ignoreExtra, protectedRelPaths: config.protectedRelPaths, unicodeCollisionPolicy: config.unicodeCollisionPolicy, conflictResolution, textMergeBaseMaxBytes: config.textMergeBaseMaxBytes, recheckRemoteBeforeApply: config.recheckRemoteBeforeApply, manifestObjectKey: config.manifestObjectKey, manifestKey: config.manifestKey, apply, allowDelete, listLocalFiles, loadState, saveState, ignoreMatcher, progress: (message) => console.error(message),
   });
   if (!apply && result.ok) console.error("\ndry-runのため実際の変更は行っていません。--apply を付けて実行してください。");
   report(result); console.log(JSON.stringify(resultForJson(result), null, 2)); process.exitCode = result.ok ? 0 : 1;

@@ -89,7 +89,8 @@ export async function collectRemote(remoteItems, cipher, prefix, ignoreMatcher, 
   return { remotes, ignored, conflicts };
 }
 
-export async function planSync({ vaultPath: root, localFiles, remoteItems, remoteMap, prevEntries, ignoreMatcher, cipher, r2Prefix, r2, unicodeCollisionPolicy = "error", collisionStats = { ignored: 0 }, merge = false, manifest = null, manifestKey = null }) {
+export async function planSync({ vaultPath: root, localFiles, remoteItems, remoteMap, prevEntries, ignoreMatcher, cipher, r2Prefix, r2, unicodeCollisionPolicy = "error", collisionStats = { ignored: 0 }, merge = false, conflictResolution = null, manifest = null, manifestKey = null }) {
+  const resolution = conflictResolution ?? (merge ? "merge" : "mtime");
   const remoteByPath = remoteMap ?? (await collectRemote(remoteItems, cipher, r2Prefix, ignoreMatcher, unicodeCollisionPolicy, collisionStats)).remotes;
   const actions = [], candidates = [];
   const paths = [...new Set([...localFiles.keys(), ...remoteByPath.keys(), ...Object.keys(prevEntries)])].sort();
@@ -126,7 +127,9 @@ export async function planSync({ vaultPath: root, localFiles, remoteItems, remot
     const remote = await r2.getObject(candidate.rem.key), remoteBytes = Buffer.from(await cipher.decryptContent(remote.bytes));
     if (equal(localBytes, remoteBytes)) { actions.push({ type: "SEED", relPath: candidate.relPath, localSnapshotHash: hash(localBytes), remoteEtag: candidate.rem.etag, localContentHash: hash(localBytes) }); return; }
     const remoteMs = remoteMtime(remote.metadata, candidate.rem);
-    if (candidate.type === "BOTH_CHANGED" && merge) {
+    if (candidate.type === "BOTH_CHANGED" && resolution === "local") actions.push({ type: "PUSH", relPath: candidate.relPath, localSnapshotHash: hash(localBytes), reason: "両側変更・ローカルを採用" });
+    else if (candidate.type === "BOTH_CHANGED" && resolution === "remote") actions.push({ type: "PULL", relPath: candidate.relPath, localSnapshotHash: hash(localBytes), remoteKey: candidate.rem.key, remoteEtag: candidate.rem.etag, data: remoteBytes, mtimeMs: remoteMs, reason: "両側変更・リモートを採用" });
+    else if (candidate.type === "BOTH_CHANGED" && resolution === "merge") {
       const base = baseBytes(candidate.prev);
       if (!base) actions.push({ type: "CONFLICT", relPath: candidate.relPath, reason: "merge base is unavailable in checkpoint state" });
       else {
@@ -220,7 +223,7 @@ export async function executeFullSync(options) {
   }
   progress(`local files: ${localFiles.size}件 / remote objects: ${listed.length}件 / 前回状態: ${Object.keys(previous).length}件`);
   if (reconciled) progress(`local paths reconciled: ${reconciled}件`);
-  const actions = await planSync({ vaultPath: root, localFiles, remoteItems: listed, remoteMap: collected.remotes, prevEntries: previous, ignoreMatcher, cipher, r2Prefix, r2: { getObject }, unicodeCollisionPolicy, collisionStats, merge: true, manifest, manifestKey });
+  const actions = await planSync({ vaultPath: root, localFiles, remoteItems: listed, remoteMap: collected.remotes, prevEntries: previous, ignoreMatcher, cipher, r2Prefix, r2: { getObject }, unicodeCollisionPolicy, collisionStats, merge: options.conflictResolution === "merge", conflictResolution: options.conflictResolution ?? "merge", manifest, manifestKey });
   const conflictsFromActions = actions.filter(({ type }) => type === "CONFLICT").map((action) => ({ path: action.relPath, reason: action.reason }));
   const conflicts = [...collected.conflicts, ...conflictsFromActions];
   const blockedPaths = new Set(conflicts.filter((item) => item.path && item.path !== "<remote-list>").map((item) => item.path));

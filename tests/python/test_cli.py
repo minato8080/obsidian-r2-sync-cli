@@ -329,6 +329,8 @@ class CliTests(unittest.TestCase):
                     ("textMergeBaseMaxBytes", -1),
                     ("textMergeBaseMaxBytes", True),
                     ("recheckRemoteBeforeApply", "false"),
+                    ("conflictResolution", "mtime"),
+                    ("conflictResolution", []),
                     ("fetchConcurrency", 0),
                     ("fetchConcurrency", 17),
                     ("fetchConcurrency", True),

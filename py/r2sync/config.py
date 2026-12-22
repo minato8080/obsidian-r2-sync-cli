@@ -9,6 +9,7 @@ from . import PullError
 
 
 UNICODE_COLLISION_POLICIES = {"error", "prefer-nfc"}
+CONFLICT_RESOLUTIONS = {"merge", "local", "remote"}
 
 
 def _config_relative_path(value: str | Path, config_path: Path) -> Path:
@@ -42,6 +43,9 @@ def _load_config(path: Path) -> dict:
     max_base_bytes = config.get("textMergeBaseMaxBytes")
     if max_base_bytes is not None and (isinstance(max_base_bytes, bool) or not isinstance(max_base_bytes, int) or max_base_bytes < 0):
         raise PullError("textMergeBaseMaxBytes must be a non-negative integer")
+    conflict_resolution = config.get("conflictResolution", "merge")
+    if not isinstance(conflict_resolution, str) or conflict_resolution not in CONFLICT_RESOLUTIONS:
+        raise PullError("conflictResolution must be merge, local, or remote")
     if "recheckRemoteBeforeApply" in config and not isinstance(config["recheckRemoteBeforeApply"], bool):
         raise PullError("recheckRemoteBeforeApply must be true or false")
     fetch_concurrency = config.get("fetchConcurrency", 2)

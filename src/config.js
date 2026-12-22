@@ -13,6 +13,8 @@ function required(config, key) {
   return config[key];
 }
 
+const CONFLICT_RESOLUTIONS = new Set(["merge", "local", "remote"]);
+
 function validate(config) {
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("config root must be an object");
   for (const key of ["vaultPath", "statePath", "endpoint", "bucket", "accessKeyId", "secretAccessKey", "mode"]) {
@@ -23,6 +25,7 @@ function validate(config) {
   if (config.ignoreExtra !== undefined && (!Array.isArray(config.ignoreExtra) || !config.ignoreExtra.every((v) => typeof v === "string"))) throw new Error("ignoreExtra must be an array of strings");
   if (config.encryption !== undefined && !["rclone-base64", "plain"].includes(config.encryption)) throw new Error("encryption must be rclone-base64 or plain");
   if (config.textMergeBaseMaxBytes !== undefined && (!Number.isInteger(config.textMergeBaseMaxBytes) || config.textMergeBaseMaxBytes < 0)) throw new Error("textMergeBaseMaxBytes must be a non-negative integer");
+  if (config.conflictResolution !== undefined && (typeof config.conflictResolution !== "string" || !CONFLICT_RESOLUTIONS.has(config.conflictResolution))) throw new Error("conflictResolution must be merge, local, or remote");
   if (config.recheckRemoteBeforeApply !== undefined && typeof config.recheckRemoteBeforeApply !== "boolean") throw new Error("recheckRemoteBeforeApply must be true or false");
   if (config.unicodeCollisionPolicy !== undefined && !["error", "prefer-nfc"].includes(config.unicodeCollisionPolicy)) throw new Error("unicodeCollisionPolicy must be error or prefer-nfc");
   if (config.fetchConcurrency !== undefined && (!Number.isInteger(config.fetchConcurrency) || config.fetchConcurrency < 1 || config.fetchConcurrency > 16)) throw new Error("fetchConcurrency must be an integer from 1 to 16");
@@ -59,6 +62,7 @@ export async function loadConfig(configPath = path.join(process.cwd(), "config.j
     encryption: parsed.encryption ?? "rclone-base64",
     ignoreExtra: parsed.ignoreExtra ?? [],
     unicodeCollisionPolicy: parsed.unicodeCollisionPolicy ?? "error",
+    conflictResolution: parsed.conflictResolution ?? "merge",
     recheckRemoteBeforeApply: parsed.recheckRemoteBeforeApply ?? true,
     protectedRelPaths: [rel(resolved), rel(statePath)].filter(Boolean),
     manifestObjectKey: parsed.manifestObjectKey ? `${normalizePrefix(parsed.remotePrefix)}${parsed.manifestObjectKey.replace(/\\/g, "/")}` : null,

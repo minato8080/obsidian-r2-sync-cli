@@ -190,6 +190,7 @@ def execute_full_sync(
     manifest_object_key: str | None = None,
     manifest_key: str | None = None,
     progress=None,
+    conflict_resolution: str | None = None,
 ) -> dict:
     """Run the opt-in full bidirectional sync path.
 
@@ -197,6 +198,9 @@ def execute_full_sync(
     Remote deletes and local PUSHes remain explicit capabilities so a plain
     full PULL config cannot accidentally alter the remote or local vault.
     """
+    resolution = conflict_resolution if conflict_resolution is not None else ("merge" if merge else "mtime")
+    if resolution not in {"merge", "local", "remote", "mtime"}:
+        raise ValueError("conflict_resolution must be merge, local, or remote")
     started = time.perf_counter()
     vault = Path(vault_path).expanduser().resolve()
     state_file = Path(state_path).expanduser().resolve()
@@ -356,7 +360,14 @@ def execute_full_sync(
                     actions.append({"type": "SEED", "path": path_name, "remote": remote_info, "localBytes": local_bytes, "reason": "両側でtouchされたが内容は一致・転送スキップ"})
                     continue
                 prev = candidate["prev"]
-                if merge:
+                if resolution == "local":
+                    if push:
+                        actions.append({"type": "PUSH", "path": path_name, "remote": remote_info, "localBytes": local_bytes, "localMtimeMs": candidate["localMtimeMs"], "enabled": True, "reason": "両側変更・ローカルを採用"})
+                    else:
+                        conflicts.append({"path": path_name, "reason": "local conflict resolution requires PUSH to be enabled"})
+                elif resolution == "remote":
+                    actions.append({"type": "PULL", "path": path_name, "remote": remote_info, "hadLocal": True, "data": remote_bytes, "etag": remote_object.etag or remote_info.get("etag"), "mtimeMs": _remote_mtime_ms(remote_object, remote_info), "localSnapshotHash": hashlib.sha256(local_bytes).hexdigest(), "reason": "両側変更・リモートを採用"})
+                elif resolution == "merge":
                     base = _state_base_bytes(prev)
                     if base is None:
                         conflicts.append({"path": path_name, "reason": "merge base is unavailable in checkpoint state"})

@@ -19,6 +19,7 @@ Obsidianが起動していない状態でも、VaultとCloudflare R2を同期で
 - Remotely Saveのrclone-base64暗号化形式と互換にする
 - VaultとR2を全走査し、独自の3-way比較でPUSH／PULL／NOOP／削除を判定する
 - `config.json`の`statePath`で本PJ自身の前回状態を管理する
+- full同期の両側変更ファイルは、`conflictResolution`（`merge`／`local`／`remote`）で解消方向を指定できる。既定値は`merge`とし、`--conflict-resolution`で設定値を実行単位に上書きできる
 - 設定移行時は、旧Node版の`.sync-state.json`を自動で新stateへ採用しない。新`statePath`が存在せず旧stateだけが存在する場合は、R2接続・Vault/R2変更を行わず、明示的な移行を要求する
 - デフォルトはdry-runとし、実行系・削除系には明示フラグを要求する
 - `NOOP`は変更なし件数として表示するだけで、適用処理・checkpoint更新・適用進捗には含めない
@@ -47,6 +48,7 @@ Obsidianが起動していない状態でも、VaultとCloudflare R2を同期で
 
 - `--apply`がない実行はdry-run。付けるとPUSH／PULL／mergeを実行する
 - リモート／ローカル削除だけは`--allow-delete`が必要
+- `conflictResolution=local`はVault側をPUSHしてR2側を置換し、`conflictResolution=remote`はR2側をPULLしてVault側を置換する。`merge`で解消できない重複変更、baseなし、バイナリはこの指定で対象パス単位に解消できる
 - iOSバックグラウンド実行の保証
 - 全走査・全量取得に対する5秒保証
 

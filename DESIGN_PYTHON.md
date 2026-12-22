@@ -49,11 +49,13 @@ planner → 標準ライブラリのみ
 
 ## 設定とCLI
 
-設定JSONのkey、default、validationは既存形式を維持する。主要項目は`vaultPath`、`statePath`、R2接続情報、`password`、`mode`、`remotePrefix`、`files`、`ignoreExtra`、`fetchConcurrency`、`applyConcurrency`、`requestTimeoutSeconds`、`unicodeCollisionPolicy`、`textMergeBaseMaxBytes`、`recheckRemoteBeforeApply`である。
+設定JSONのkey、default、validationは既存形式を維持する。主要項目は`vaultPath`、`statePath`、R2接続情報、`password`、`mode`、`remotePrefix`、`files`、`ignoreExtra`、`fetchConcurrency`、`applyConcurrency`、`requestTimeoutSeconds`、`unicodeCollisionPolicy`、`textMergeBaseMaxBytes`、`recheckRemoteBeforeApply`、`conflictResolution`である。
+
+`conflictResolution`は`merge`（既定）、`local`、`remote`のいずれかとする。full同期では`merge`が3-way merge、`local`がVault側のPUSH、`remote`がR2側のPULLを選ぶ。CLIの`--conflict-resolution`は設定値を上書きする。R2一覧の構造的な競合はこの方針では解消しない。
 
 `mode`は必須とし、`full`または`probe`を指定する。相対`statePath`は設定JSONのdirectoryだけを基準とする。
 
-CLI optionは`--apply`、`--allow-delete`、`--check-ignore`、`--verbose`とする。stdoutは最終JSON専用、進捗はstderrへ逐次flushする。
+CLI optionは`--apply`、`--allow-delete`、`--check-ignore`、`--verbose`、`--conflict-resolution`とする。stdoutは最終JSON専用、進捗はstderrへ逐次flushする。
 
 ## 暗号化とR2
 

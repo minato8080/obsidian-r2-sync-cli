@@ -94,6 +94,28 @@ async function run() {
     } finally { await fs.rm(root, { recursive: true, force: true }); }
   }
 
+  for (const [conflictResolution, expectedLocal, expectedRemote, actionType] of [
+    ["local", "local\n", "local\n", "PUSH"],
+    ["remote", "remote\n", "remote\n", "PULL"],
+  ]) {
+    const { root, vault, state } = await makeRoot(`r2-sync-full-conflict-${conflictResolution}-`);
+    try {
+      await fs.writeFile(path.join(vault, "note.md"), "base\n");
+      const objects = new Map();
+      const api = remoteApi(objects);
+      const seeded = await executeFullSync({ vaultPath: vault, statePath: state, listRemote: api.listRemote, getObject: api.getObject, putObject: api.putObject, deleteObject: api.deleteObject, cipher, apply: true, allowDelete: true, listLocalFiles, loadState, saveState, ignoreMatcher: createIgnoreMatcher([]) });
+      assert.equal(seeded.ok, true);
+      await fs.writeFile(path.join(vault, "note.md"), "local\n");
+      objects.set("note.md", { bytes: Buffer.from("remote\n"), etag: "remote-new" });
+      const result = await executeFullSync({ vaultPath: vault, statePath: state, listRemote: api.listRemote, getObject: api.getObject, putObject: api.putObject, deleteObject: api.deleteObject, cipher, apply: true, allowDelete: true, conflictResolution, listLocalFiles, loadState, saveState, ignoreMatcher: createIgnoreMatcher([]) });
+      assert.equal(result.ok, true);
+      assert.equal(result.conflicts.length, 0);
+      assert.equal(result.appliedByType[actionType], 1);
+      assert.equal(await fs.readFile(path.join(vault, "note.md"), "utf8"), expectedLocal);
+      assert.equal(objects.get("note.md").bytes.toString("utf8"), expectedRemote);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }
+
   {
     const { root, vault, state } = await makeRoot("r2-sync-full-push-failure-");
     try {

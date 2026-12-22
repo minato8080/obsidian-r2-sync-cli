@@ -14,6 +14,7 @@
   "applyConcurrency": 1,
   "requestTimeoutSeconds": 30,
   "textMergeBaseMaxBytes": 1048576,
+  "conflictResolution": "merge",
   "recheckRemoteBeforeApply": true,
   "manifestObjectKey": "<manifest-object-key>",
   "manifestKey": "<separate-manifest-sync-key>",

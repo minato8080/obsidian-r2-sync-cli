@@ -428,6 +428,35 @@ class SyncWorkflowTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "local\n")
             self.assertEqual(remote.objects["note.md"].data, before_remote)
 
+    def test_full_sync_conflict_resolution_direction(self):
+        for resolution, expected_local, expected_remote, action_type in (
+            ("local", b"local\n", b"local\n", "PUSH"),
+            ("remote", b"remote\n", b"remote\n", "PULL"),
+        ):
+            with self.subTest(resolution=resolution), tempfile.TemporaryDirectory() as root:
+                vault = Path(root) / "vault"
+                state = Path(root) / "state.json"
+                vault.mkdir()
+                target = vault / "note.md"
+                target.write_bytes(b"base\n")
+                remote = FakeRemote({})
+                seeded = execute_full_sync(vault, state, remote.list, remote.get, remote.put, remote.delete, PlainContent(), apply=True, push=True)
+                self.assertTrue(seeded["ok"], seeded)
+
+                target.write_bytes(b"local\n")
+                remote.objects["note.md"] = RemoteObject(b"remote\n", "remote-new", {})
+                result = execute_full_sync(
+                    vault, state, remote.list, remote.get, remote.put, remote.delete,
+                    PlainContent(), apply=True, push=True, merge=True,
+                    conflict_resolution=resolution,
+                )
+
+                self.assertTrue(result["ok"], result)
+                self.assertFalse(result["conflicts"])
+                self.assertEqual(result["appliedByType"], {action_type: 1})
+                self.assertEqual(target.read_bytes(), expected_local)
+                self.assertEqual(remote.objects["note.md"].data, expected_remote)
+
     def test_full_sync_applies_non_conflicting_paths_around_merge_conflict(self):
         with tempfile.TemporaryDirectory() as root:
             vault = Path(root) / "vault"

@@ -58,6 +58,8 @@ NOOPは集計だけに含め、適用・checkpoint更新・適用進捗から外
 
 初回に両側へ存在するファイル、remoteだけの再upload、両側変更では、転送前に復号済み内容を比較して同一内容の誤検出をSEEDへ落とす。
 
+`conflictResolution`は`merge`（既定）、`local`、`remote`のいずれかとする。full同期では`merge`が従来の3-way mergeを行い、`local`は両側変更をPUSH、`remote`は両側変更をPULLする。CLIの`--conflict-resolution`は設定値を上書きする。R2一覧の構造的な競合はこの方針では解消しない。
+
 ## 除外規則
 
 `src/ignore.js`は`.git/`、`node_modules/`、`.DS_Store`、`Thumbs.db`、`state.json`を既定除外する。環境固有の除外は`config.json`の`ignoreExtra`で指定し、Python版と同じくVaultルート基準で評価する。設定ファイル、state、state更新用一時ファイルは自動保護する。同じ判定を旧checkpointにも適用し、後から除外したパスは記録だけを外してローカルとR2の実体は変更しない。

@@ -85,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", required=True, help="path to the JSON config")
     parser.add_argument("--apply", action="store_true", help="replace vault files and checkpoint state")
     parser.add_argument("--allow-delete", action="store_true", help="allow planned remote/local deletions in full mode")
+    parser.add_argument("--conflict-resolution", choices=("merge", "local", "remote"), help="resolve both-changed files by merging, keeping Vault, or keeping R2")
     parser.add_argument(
         "--check-ignore", nargs="*", metavar="PATH",
         help="check ignored vault-relative paths locally; omit PATH to list ignored vault entries",
@@ -149,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         fetch_concurrency = config.get("fetchConcurrency", 2)
         apply_concurrency = config.get("applyConcurrency", 1)
         request_timeout = config.get("requestTimeoutSeconds", 30)
+        conflict_resolution = args.conflict_resolution or config.get("conflictResolution", "merge")
         r2 = R2Client(
             config["endpoint"], config["bucket"], config["accessKeyId"], config["secretAccessKey"],
             timeout=request_timeout,
@@ -168,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             result = execute_full_sync(
                 config["vaultPath"], state_path, r2.list_all, r2.get_object, r2.put_object, r2.delete_object, decoder,
                 remote_prefix=prefix, extra_patterns=config.get("ignoreExtra", []), apply=args.apply,
-                push=True, allow_delete=args.allow_delete, merge=True,
+                push=True, allow_delete=args.allow_delete, merge=conflict_resolution == "merge", conflict_resolution=conflict_resolution,
                 extra_protected_paths=extra_protected_paths,
                 text_merge_base_max_bytes=config.get("textMergeBaseMaxBytes"),
                 recheck_remote_before_apply=config.get("recheckRemoteBeforeApply", True),
