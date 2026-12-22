@@ -1,5 +1,15 @@
 # r2-sync Project Operations
 
+## Global Agent Harness
+
+This Project uses the `development` Harness Profile. Universal safety, secret protection, Main Agent ownership, context boundaries, subagent use, model escalation, approval, and auditability follow the user-level Global Invariants and cannot be overridden by this Project.
+
+The Main Agent continuously owns the normal loop: `understand → investigate → plan → implement → deterministic verification → diagnose/fix → self-review → risk assessment`. Use subagents only for large-scale exploration, independent specification research, non-dependent parallel work, or independent review; do not hand off task ownership.
+
+Project-specific verification consists of `npm test`, `npm run build` when needed, public-content checks, and dry-run result review. Treat `npm run sync:apply`, `npm run sync:full`, R2 changes, Vault writes, deletions, and publication as external side effects; execute them only after confirming the target, scope, and impact and receiving explicit approval. Treat `--allow-delete` as especially irreversible.
+
+Do not copy common safety policy or the Harness Core into this repository. The Project Policy below keeps only the differences for public-repository constraints, R2/Vault synchronization, dry-runs, and prohibitions on personal information and secrets.
+
 This is a public repository. Do not bring personal environment information or operations that cannot be generalized for public users into the repository.
 
 ## Placement Boundaries
